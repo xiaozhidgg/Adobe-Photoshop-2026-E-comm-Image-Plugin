@@ -568,8 +568,17 @@ window.Ecom = window.Ecom || {};
     return parts.join(" · ");
   }
 
+  // ★ 用户 m05345：「强行停止」。只置位中止标志 → ps.run 的重试/等待循环立刻收手并返回 aborted；
+  //   已发给 PS 的命令无法撤回（历史里可用「回退」或 Ctrl+Z）。这里不动 busy：正在跑的步骤自己会在 finally 里收尾。
+  function onAbort() {
+    var ps = window.Ecom.ps;
+    if (ps && typeof ps.abortNow === "function") ps.abortNow();
+    log("warn", "[强行停止] 已请求停止：正在重试/等待的步骤会在下一步检查时退出；已发出的命令不回滚（可用「回退」或 Ctrl+Z）");
+  }
+
   async function onManualRotate() {
     if (busy) return;
+    window.Ecom.ps.resetAbort();
     var miss = require3("straightenApply", "rotateManual");
     if (miss) {
       log("error", "[旋转图层] fail · " + miss.error);
@@ -642,6 +651,7 @@ window.Ecom = window.Ecom || {};
 
   async function onRunAll() {
     if (busy) return;
+    window.Ecom.ps.resetAbort();
     busy = true;
     api.setBusy(true, "一键生成全部：执行中…");
     try {
@@ -701,6 +711,7 @@ window.Ecom = window.Ecom || {};
   }
 
   async function onRunModule(key) {
+    window.Ecom.ps.resetAbort();
     if (busy) return;
     var step = flowEntry(key);
     if (!step) {
@@ -722,6 +733,7 @@ window.Ecom = window.Ecom || {};
 
   // 只读探针（摆正）：跑一轮分析 + 应用后回读，只写日志、不改画面。无画面副作用，故与其它处理器同用 busy 守卫。
   async function onRunProbe() {
+    window.Ecom.ps.resetAbort();
     if (busy) return;
     var miss = require3("straightenProbe", "run");
     if (miss) {
@@ -757,6 +769,7 @@ window.Ecom = window.Ecom || {};
   }
 
   async function onRestore() {
+    window.Ecom.ps.resetAbort();
     if (busy) return;
     if (!snapshotToken) {
       log("error", "没有可用的回退快照（快照在「一键生成全部」开始时创建）。");
@@ -962,6 +975,7 @@ window.Ecom = window.Ecom || {};
         onManualRotate: onManualRotate,
         onRunProbe: onRunProbe,
         onRestore: onRestore,
+        onAbort: onAbort,
         onStateChange: onStateChange,
         onPickColor: onPickColor,
         onAddSize: onAddSize,

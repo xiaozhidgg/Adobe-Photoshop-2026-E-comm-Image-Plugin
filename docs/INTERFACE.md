@@ -251,6 +251,11 @@ cutout.remove(opts)  // opts: { contract:number, feather:number }  (px)
 //     layerName, hasMask:boolean, usedFallback:boolean, maskCoverage:number   // 0..1 非零蒙版像素占比
 //   }}>
 //
+// ★ v8（用户 m05345）：跑链之前若该图层【已有图层蒙版】，先发 delete userMask（明确指向 mask 通道）——
+//   否则链里的 make(revealSelection) 会被 PS 回「命令"建立:"当前不可用」，而 ps.run 把它当"宿主忙"
+//   整条 rasterize+autoCutout 反复重跑（真机 2026-10-19 10:42 六次 × 5s 退避后 PS 崩溃）。
+//   删不掉 → 直接 ok:false（"旧图层蒙版删不掉…请手动删掉后重试"），绝不带着旧蒙版硬跑。
+//
 // 主路径（全链实测取证）：rasterizeLayer → autoCutout{sampleAllLayers:false}
 //                        → [contract(选区)] → [feather(选区)]      ← 边缘净化在这里做，不在蒙版上做
 //                        → make channel mask revealSelection
@@ -277,7 +282,7 @@ cutout.subjectBounds() // → Promise<{ok, error?, data?:{ left,top,right,bottom
 
 ```js
 backdrop.setSolid(opts)   // opts: { hex:string }        ★ v3：不再接受 name
-// → Promise<{ok, error?, data?:{ layerId, layerName, hiddenIds:number[] }}>
+// → Promise<{ok, error?, data?:{ layerId, layerName, deletedIds:number[] }}>
 // make + contentLayer + solidColorLayer(RGBColor 0..255)，随后 move 到 _enum:"back"（手册 B5+B6）
 // ★ 层序一律用 {_obj:"move", to:{_ref:"layer",_enum:"ordinal",_value:"back"}}。
 //   `_place` 这个键在全树 0 命中，不要用。
@@ -287,8 +292,12 @@ backdrop.setSolid(opts)   // opts: { hex:string }        ★ v3：不再接受 n
 //      v2 让 index.js 把颜色名当图层名传进来（真机日志里层名叫「自定义色」），
 //      于是既找不到旧背景、也无法隐藏它，每换一次色就多一个图层。
 //   2. 建新层【之前】，把文档里所有 name===BG_NAME 且 kind==="solidColor" 的已有层
-//      逐个 {_obj:"set", to:{_obj:"layer", visible:false}} 隐藏（用户选定语义：隐藏旧的、显示新的）。
-//      返回 hiddenIds 供 UI/日志显示。
+//      **逐个删掉**（v8，用户 m05345 原话：「背景点第二次不会把第一次的删除，我想要它自动把之前的背景颜色图层删掉」）。
+//      v3 是隐藏（旧层越点越多），已废弃。返回 deletedIds 供 UI/日志显示。
+//      删除两种形态都试：① {_obj:"delete",_target:[{_ref:"layer",_id}]} ② 先 select 再
+//      {_obj:"delete",_target:[{_ref:"layer",_enum:"ordinal",_value:"targetEnum"}]}；
+//      每次删除后回读 layerExistsById 确认（本项目规矩：命令成功 ≠ 生效），判据只看「层还在不在」。
+//      id 已失效（换色/置底链重建过）就直接跳过，不拿失效 id 去 delete（那会换来无意义的「当前不可用」重试）。
 
 backdrop.addShadow(opts)  // opts: { opacity:0..100, blur:px, offsetY:px, color:"#RRGGBB",
                           //         subjectLayerId:number }
@@ -798,3 +807,33 @@ window.Ecom.straightenApply.run({ subjectLayerId, subjectLayerName, subjectLayer
 - `cutout.remove` 返回值：`maskEnabled:true`（恒为启用）、`maskApplied`（= 是否已回读确认启用，**不是**是否已烘焙，读不到时 `null`）、`bakeBySetting`。
 - 回读：`getUserMaskCoverage` 给出 `hasMask/maskEnabled/coverage`；若真读到 `maskEnabled === false`（极端情况），日志写「蒙版存在但处于停用状态：请在图层面板点一下蒙版缩览图启用」，不静默。
 - 证据状态：`UsrM` ↔ `userMaskEnabled` 的字符/字符串 ID 对应已在 `docs/DEVELOPER.md:270` 与 `本地取证材料 RESEARCH-host.md:223`（`UsrM | 1433629261 | userMaskEnabled | ✅`）取证；无蒙版时该键**不存在**（`本地取证材料 RESEARCH-host.md:562`）。
+
+---
+
+## 15.5 v7 → v8：强行停止、重复抠图先删旧蒙版、换背景改为删除旧层
+
+依据：用户 m05345 原话「日志一栏加个强行停止的按钮，用来停止插件；现在扣完图之后又点一次抠图会卡住，进入等待，然后ps崩溃了，查明原因；背景点第二次不会把第一次的删除，我想要它自动把之前的背景颜色图层删掉」。
+
+### 15.5.1 `ps.abortNow()` / `ps.resetAbort()` / `ps.isAborted()`（新增）
+
+- `plugin/src/ps.js` 内部维护一个 `ABORTED` 标志；`run()` 的 **每次重试循环开头**、以及 `waitHostIdle` 返回之后各检查一次，置位即返回 `{ok:false, aborted:true, error:"已被用户强行停止（面板「日志」区的「强行停止」）"}`。
+- 幂等、同步、无副作用：只让"还没发出去的下一步"不再发生。**已经在 PS 里执行的命令不会回滚** —— 面板文案与日志都必须这么写（回滚走「回退」或 Ctrl+Z）。
+- `plugin/index.js` 的 `onAbort()` = `ps.abortNow()` + 一条 warn 日志；它**不动 `busy`** —— 正在跑的步骤自己会在 `finally` 里收尾（否则用户能并发启动第二步）。
+- `onRunAll / onRunModule / onManualRotate / onRunProbe / onRestore` 入口第一件事都是 `ps.resetAbort()`（上一次的"停止"不能污染下一次操作）。
+- 面板：`plugin/src/ui.js` `buildLog()` 新建「强行停止」按钮（不 `reg()`），`setBusy()` 末尾单独管它的禁用状态（`disabled = !busy`）—— 其余按钮在 busy 时全禁用，它反过来只在 busy 时可点。
+
+### 15.5.2 重复抠图：先删旧蒙版再跑链
+
+根因（真机 2026-10-19 10:42:12~10:42:37）：图层已有图层蒙版时，抠图链里的 `make(userMaskEnabled:revealSelection)` 被 PS 回 `命令"建立:"当前不可用`；`ps.js` 的 `BUSY_RE` 把这句当"宿主忙"，于是整条 `rasterize + autoCutout` 被重跑 6 次（逐次退避到 5s），大图上反复重建把 PS 拖崩。
+
+- `cutout.remove()` 在跑链之前：`ps.hasUserMask(subject.id, 8000, subject.name)` → 若 `hasMask` 为真，先 `ps.run(deleteMaskChain(), {label:"电商图片制作 · 清除旧蒙版", busyRetries:3, busyBudgetMs:20000})`（`deleteMaskChain` = `{_obj:"delete",_target:[{_ref:"channel",_enum:"channel",_value:"mask"}]}`，明确指向 mask 通道，不是当前通道）。
+- 删不掉 ⇒ `ok:false`，错误「旧图层蒙版删不掉（…）—— 请手动删掉该图层的蒙版后重试」；**不带着旧蒙版硬跑**。
+- 读不到蒙版状态（`!ok`）⇒ 只写 warn 并按无蒙版继续（不阻断正常流程）。
+- 自检：`verify/cutout-automask-check.js` 的第 4 组场景断言「发了『清除旧蒙版』步骤」「`delete` 出现在 `make` 之前」「删旧蒙版也不是靠停用蒙版」。
+
+### 15.5.3 换背景：删除旧背景层（不是隐藏）
+
+- `backdrop.setSolid()` 建新层之前，把文档里所有 `name === BG_NAME` 且 `kind ∈ {solidColor, solid}` 的层（含 v3 时代被隐藏的残留）**逐个删除**；返回 `data:{layerId, layerName, deletedIds}`（`hiddenIds` 已删除，无外部消费者）。
+- 删除两种形态依次试，且每次都回读 `layerExistsById` 确认：① `{_obj:"delete",_target:[{_ref:"layer",_id}]}` ② `select` + `{_obj:"delete",_target:[{_ref:"layer",_enum:"ordinal",_value:"targetEnum"}]}`。两道都失败只写 warn（"请在图层面板手动删"），不阻断背景创建。
+- 旧 id 已失效（换色/置底链重建过图层）⇒ 跳过并写 warn，不拿失效 id 去触发「当前不可用」重试。
+

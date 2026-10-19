@@ -727,6 +727,15 @@ window.Ecom = window.Ecom || {};
       clr.addEventListener("click", function () {
         while (logBody.firstChild) logBody.removeChild(logBody.firstChild);
       });
+      // ★ 用户 m05345：卡住时的逃生阀。只置位中止标志，真正的退出发生在 ps.run 的重试/等待循环里；
+      //   不 reg()，因为它要在 busy 时【可用】（setBusy 末尾单独管它的禁用状态）。
+      inner.btnStop = button(row, "强行停止", true);
+      inner.btnStop.title = "停止当前正在跑的步骤：重试与等待循环会立刻放弃；已发给 PS 的命令不会回滚（可用「回退」或 Ctrl+Z）";
+      inner.btnStop.disabled = true;
+      inner.btnStop.addEventListener("click", function () {
+        fire("onAbort");
+        pushLog("warn", "已按下「强行停止」：正在跑的重试/等待循环会在下一步检查时退出");
+      });
       // 只读探针（摆正）：只写日志、不改画面（后续「一键摆正」的取证前置）
       var probe = button(row, "探针（只读）", true);
       probe.title = "只读探针：取像素 → 数学分析 → 探测事件名可用性；只写日志，不改画面";
@@ -1031,6 +1040,8 @@ window.Ecom = window.Ecom || {};
             n.__prevDisabled = false;
           }
         }
+        // 强行停止：只在真正有操作在跑时可点（其余按钮反过来在 busy 时全被禁用）
+        if (inner.btnStop) inner.btnStop.disabled = !busy;
         if (statusText) statusText.textContent = busy ? (label || "处理中…") : "就绪";
         if (rootEl) rootEl.className = busy ? "panel panel-busy" : "panel";
         if (!busy) refreshAll();

@@ -162,6 +162,30 @@ window.Ecom = window.Ecom || {};
       //   任一跳被拒都继续往下走（保留已拿到的那一跳的结果），两跳都失败才判失败。
       var method = "";
       var pixelCut = false;
+
+      // ★ 用户 m05345 真机事故（2026-10-19 10:42:12~10:42:37）：抠完图后再点一次「抠图」⇒ 本链里的
+      //   make(userMaskEnabled:…) 被拒「命令"建立:"当前不可用」（图层已经有蒙版），而 ps.run 把这句话当成
+      //   "宿主忙"，于是整条 rasterize + autoCutout 链被反复重跑 6 次 × 逐次退避 5s ⇒ 大图上反复重建，PS 崩溃。
+      //   ⇒ 跑链之前先把旧蒙版删掉（deleteMaskChain 明确指向 mask 通道）；删不掉就直接失败，
+      //     绝不带着旧蒙版硬跑（那只会再触发同一串重试）。
+      var oldMask = (typeof ps.hasUserMask === "function")
+        ? await ps.hasUserMask(subject.id, 8000, subject.name)
+        : { ok: false, error: "宿主没有提供 hasUserMask" };
+      if (oldMask.ok && oldMask.data && oldMask.data.hasMask) {
+        ps.log("info", "抠图：图层「" + subject.name + "」已有图层蒙版 → 重新抠图前先删掉（否则建蒙版会被 PS 判为不可用）");
+        var rDel = await ps.run(deleteMaskChain(), {
+          history: "suspend", preserveSelection: true, label: "电商图片制作 · 清除旧蒙版",
+          lockProbeLayerId: subject.id, lockProbeLayerName: subject.name,
+          busyRetries: 3, busyBudgetMs: 20000
+        });
+        if (!rDel.ok) {
+          ps.log("error", "抠图：旧蒙版删不掉 → 放弃本次抠图：" + rDel.error);
+          return { ok: false, error: "抠图：旧图层蒙版删不掉（" + rDel.error + "）—— 请手动删掉该图层的蒙版后重试" };
+        }
+        ps.log("info", "抠图：旧蒙版已删掉，开始重新抠图");
+      } else if (!oldMask.ok) {
+        ps.log("warn", "抠图：读不到图层「" + subject.name + "」的蒙版状态（" + oldMask.error + "）→ 按无蒙版继续");
+      }
       // ★ 用户 m03510 真机日志定案（13:06:48→13:08:48）：removeBackground 排第一跳时，跑完它 PS 会把描述符
       //   通道锁死 ≥16 分钟（第 37..40 次重试仍是「命令"选择"当前不可用」），第二跳「建蒙版」根本没机会跑 ——
       //   这正是用户反复看到的「抠图还是有问题 / 读不到蒙版」。而 12:31、12:48、13:31 三次真机里

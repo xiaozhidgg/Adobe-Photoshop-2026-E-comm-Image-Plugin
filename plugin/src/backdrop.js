@@ -60,19 +60,37 @@ window.Ecom = window.Ecom || {};
     return list.length ? list[0] : null;
   }
 
-  // v3 语义：隐藏旧的、显示新的（不是删除）
-  async function hideLayers(ps, ids, label) {
-    var hidden = [];
+  // ★ 用户 m05345：「背景点第二次不会把第一次的删除，我想要它自动把之前的背景颜色图层删掉」
+  //   ⇒ v8 语义：建新背景层之前【删掉】旧背景层（v3 只是隐藏，旧层一直堆在文档里、越点越多）。
+  //   先确认 id 仍存在：换色/置底链里图层 id 可能已失效（背景层被转换/重建都会换 id），
+  //   拿失效 id 去 delete 只会被 PS 回「命令"删除"当前不可用」并触发无意义的忙重试。
+  async function deleteLayers(ps, ids, label) {
+    var deleted = [];
     for (var i = 0; i < ids.length; i++) {
+      var still = (typeof ps.layerExistsById === "function") ? await ps.layerExistsById(ids[i]) : true;
+      if (!still) { ps.log("warn", label + "：id=" + ids[i] + " 已不存在，跳过"); continue; }
+      var opts = { history: "suspend", preserveSelection: true, label: label };
       var r = await ps.run([{
-        _obj: "set",
-        _target: [{ _ref: "layer", _id: ids[i] }],
-        to: { _obj: "layer", visible: false }
-      }], { history: "suspend", preserveSelection: true, label: label });
-      if (r.ok) hidden.push(ids[i]);
-      else ps.log("warn", label + "失败（id=" + ids[i] + "）：" + r.error);
+        _obj: "delete",
+        _target: [{ _ref: "layer", _id: ids[i] }]
+      }], opts);
+      if (r.ok) {
+        // 删除是破坏性操作：按本项目规矩回读确认（还在就说明删的是别的东西或没删成）
+        var gone = (typeof ps.layerExistsById === "function") ? !(await ps.layerExistsById(ids[i])) : true;
+        if (gone) { deleted.push(ids[i]); continue; }
+        ps.log("warn", label + "：描述符返回成功但 id=" + ids[i] + " 仍在 → 改用「选中后 targetEnum 删除」再试一次");
+      } else {
+        ps.log("warn", label + "（id=" + ids[i] + "）第一形态被拒：" + r.error + " → 改用「选中后 targetEnum 删除」再试一次");
+      }
+      var r2 = await ps.run([
+        { _obj: "select", _target: [{ _ref: "layer", _id: ids[i] }], makeVisible: false },
+        { _obj: "delete", _target: [{ _ref: "layer", _enum: "ordinal", _value: "targetEnum" }] }
+      ], opts);
+      var gone2 = (typeof ps.layerExistsById === "function") ? !(await ps.layerExistsById(ids[i])) : true;
+      if (r2.ok && gone2) deleted.push(ids[i]);
+      else ps.log("warn", label + "失败（id=" + ids[i] + "）：" + (r2.ok ? "描述符返回成功但图层仍在" : r2.error));
     }
-    return hidden;
+    return deleted;
   }
 
   function visibleIds(layers) {
@@ -97,11 +115,17 @@ window.Ecom = window.Ecom || {};
       var rgb = ps.hexToRGB(hex);
 
       // 建新层【之前】隐藏所有已有背景层，否则「换背景」只是叠加
-      var oldIds = visibleIds(listLayersByName(ps, BG_NAME, ["solidColor", "solid"]));
-      var hiddenIds = [];
+      // 所有同名背景层（含 v3 时代被隐藏的残留）一律删掉，只留新建的这一个
+      var oldLayers = listLayersByName(ps, BG_NAME, ["solidColor", "solid"]);
+      var oldIds = [];
+      for (var oi = 0; oi < oldLayers.length; oi++) oldIds.push(oldLayers[oi].id);
+      var deletedIds = [];
       if (oldIds.length) {
-        hiddenIds = await hideLayers(ps, oldIds, "电商图片制作 · 隐藏旧背景");
-        ps.log("info", "背景：已隐藏 " + hiddenIds.length + " 个旧背景层（id=" + hiddenIds.join(",") + "）");
+        deletedIds = await deleteLayers(ps, oldIds, "电商图片制作 · 删除旧背景");
+        ps.log("info", "背景：已删除 " + deletedIds.length + " 个旧背景层（id=" + deletedIds.join(",") + "）");
+        if (deletedIds.length < oldIds.length) {
+          ps.log("warn", "背景：有 " + (oldIds.length - deletedIds.length) + " 个旧背景层没删掉（见上条 warn），请在图层面板手动删");
+        }
       }
 
       // B5：填充层默认插到当前图层上方；层序在第二次 batchPlay 里单独处理（同批次拿不到新层 id）
@@ -132,8 +156,8 @@ window.Ecom = window.Ecom || {};
       if (!r2.ok) return { ok: false, error: "背景：置底失败：" + r2.error };
 
       ps.log("info", "背景：已创建纯色填充层「" + BG_NAME + "」" + hex + "（id=" + info.id +
-        "，已置底，隐藏旧层 " + hiddenIds.length + " 个）");
-      return { ok: true, data: { layerId: info.id, layerName: BG_NAME, hiddenIds: hiddenIds } };
+        "，已置底，删除旧层 " + deletedIds.length + " 个）");
+      return { ok: true, data: { layerId: info.id, layerName: BG_NAME, deletedIds: deletedIds } };
     } catch (e) {
       var msg = e && e.message ? e.message : String(e);
       return { ok: false, error: "创建背景失败：" + msg };

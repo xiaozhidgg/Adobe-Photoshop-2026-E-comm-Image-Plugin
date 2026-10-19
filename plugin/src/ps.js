@@ -363,6 +363,15 @@ window.Ecom = window.Ecom || {};
   //   所以重跑前除了探针还要补一段递增退避，并把重试次数提到 8：总等待可覆盖实测 1~3 分钟的锁死窗口
   //   （10:14:41 抠图 → 10:15:38 边缘净化成功＝晚了 57s；另一次 removeBackground 锁死 >150s）。
   var RUN_BUSY_RETRIES = 8;
+
+  // ★ 用户 m05345：「强行停止」逃生阀。置位后 run() 的重试循环、waitHostIdle 的轮询立刻放弃，
+  //   不再把重试预算跑完（真机上曾一路重试到 PS 崩溃）。每次新操作开始时由 index.js 清零。
+  var ABORTED = false;
+  function abortNow() { ABORTED = true; }
+  function resetAbort() { ABORTED = false; }
+  function isAborted() { return ABORTED; }
+  var ABORT_ERR = "已被用户强行停止（面板「日志」区的「强行停止」）";
+
   async function run(descriptors, opts) {
     // ★ 调用方可覆盖：抠图第二跳（建蒙版）必须等第一跳 removeBackground 算完 ——
     //   真机 12:40:45 第一跳完成，之后 PS 锁死描述符通道 ≥30s（12:41:45 探测仍在报「命令"获取"当前不可用」），
@@ -372,6 +381,7 @@ window.Ecom = window.Ecom || {};
     var attempt = 0;
     var lockTried = false;
     for (;;) {
+      if (ABORTED) return { ok: false, aborted: true, error: ABORT_ERR };
       var r = await runOnce(descriptors, opts);
       if (r.ok || attempt >= maxRetries || !isBusy(r.error) || !busySafeToRetry(r.data ? r.data.results : null)) {
         if (!r.ok && /modal state/i.test(String(r.error || ""))) {
@@ -413,6 +423,7 @@ window.Ecom = window.Ecom || {};
       }
       log("warn", label + " 被 PS 拒（宿主仍在忙）→ 等空闲后整条链重跑（第 " + (attempt + 1) + " 次重试）：" + r.error);
       var idle = await waitHostIdle(null, budgetMs);
+      if (ABORTED) return { ok: false, aborted: true, error: ABORT_ERR };
       if (!idle.ok) {
         log("error", "等待宿主空闲失败，放弃重跑本步：" + idle.error);
         return r;
@@ -2304,6 +2315,10 @@ window.Ecom = window.Ecom || {};
     activeLayer: activeLayer,
     layerBounds: layerBounds,
     hasUserMask: hasUserMask,
+    // 强行停止（用户 m05345）：index.js 的 onAbort 置位，各步骤的重试循环自行收手
+    abortNow: abortNow,
+    resetAbort: resetAbort,
+    isAborted: isAborted,
     waitHostIdle: waitHostIdle,
     getUserMaskCoverage: getUserMaskCoverage,
     applyUserMask: applyUserMask,
