@@ -17,6 +17,7 @@ window.Ecom = window.Ecom || {};
     var channels = data.channels;
     var mask = data.alphaMask;
     var useMask = !!mask && mask.length >= w * h;
+    var useAlpha = channels === 4 && data.fromLayer;
 
     var sumR = 0, sumG = 0, sumB = 0, sumLuma = 0, sumSat = 0, count = 0;
     var minX = w, minY = h, maxX = -1, maxY = -1;
@@ -28,6 +29,7 @@ window.Ecom = window.Ecom || {};
         var i = row + x;
         if (useMask && mask[i] === 0) continue;
         var o = i * channels;
+        if (useAlpha && rgba[o + 3] === 0) continue;
         var r = rgba[o];
         var g = rgba[o + 1];
         var b = rgba[o + 2];
@@ -66,19 +68,20 @@ window.Ecom = window.Ecom || {};
     var p95 = percentile(0.95);
 
     // 降采样网格坐标 → 文档坐标系像素
-    var sx = data.docWidth / w;
-    var sy = data.docHeight / h;
+    var frame = data.pixelFrame || { left: 0, top: 0, right: data.docWidth, bottom: data.docHeight };
+    var sx = (frame.right - frame.left) / w;
+    var sy = (frame.bottom - frame.top) / h;
     var bounds = {
-      left: Math.round(minX * sx),
-      top: Math.round(minY * sy),
-      right: Math.round((maxX + 1) * sx),
-      bottom: Math.round((maxY + 1) * sy)
+      left: Math.round(frame.left + minX * sx),
+      top: Math.round(frame.top + minY * sy),
+      right: Math.round(frame.left + (maxX + 1) * sx),
+      bottom: Math.round(frame.top + (maxY + 1) * sy)
     };
     var bw = bounds.right - bounds.left;
     var bh = bounds.bottom - bounds.top;
 
     return {
-      scope: useMask ? "subject" : "full",
+      scope: useMask || data.fromLayer ? "subject" : "full",
       bounds: bounds,
       width: bw,
       height: bh,
@@ -98,31 +101,33 @@ window.Ecom = window.Ecom || {};
     };
   }
 
-  async function subject() {
+  async function subject(opts) {
+    var id = opts && typeof opts.layerId === "number" ? opts.layerId : null;
     var ps = window.Ecom.ps;
     try {
-      var px = await ps.getSubjectPixels({ maxDim: 512 });
+      var px = await ps.getSubjectPixels({ maxDim: 512, layerId: id, applyAlpha: false });
       // ★ v4：失败分支必须落盘 —— 否则真机上「调色自动全 0」查不出原因（用户日志里连一行统计失败都没有）
       if (!px.ok) {
         ps.log("error", "主体统计失败：" + px.error);
         return { ok: false, error: px.error };
       }
+      px.data.fromLayer = id !== null;
       var stats = collectStats(px.data);
       if (!stats) {
         ps.log("error", "主体统计失败：像素采样为空，无法统计主体（蒙版可能全为 0）");
         return { ok: false, error: "像素采样为空，无法统计主体（蒙版可能全为 0）" };
       }
       // 蒙版存在但裁剪掉全部像素时按全图回退，绝不报错（INTERFACE §6）
-      if (stats.scope === "subject" && stats.sampleCount < 64) {
+      if (px.data.alphaMask && stats.sampleCount < 64) {
         ps.log("warn", "蒙版非零像素仅 " + stats.sampleCount + " 个，改用全图统计");
         var full = collectStats({
           width: px.data.width, height: px.data.height, rgba: px.data.rgba,
-          channels: px.data.channels, alphaMask: null,
+          channels: px.data.channels, alphaMask: null, fromLayer: px.data.fromLayer, pixelFrame: px.data.pixelFrame,
           docWidth: px.data.docWidth, docHeight: px.data.docHeight
         });
         if (full) stats = full;
       }
-      ps.log("info", "主体统计 scope=" + stats.scope + " 尺寸=" + stats.width + "x" + stats.height +
+      ps.log("info", "主体统计 layerId=" + id + " scope=" + stats.scope + " 尺寸=" + stats.width + "x" + stats.height +
         " 采样数=" + stats.sampleCount +
         " 平均亮度=" + stats.meanLuma.toFixed(3) + " 平均饱和=" + stats.meanSat.toFixed(1) +
         " 色偏RG=" + stats.castRG.toFixed(1) + " 色偏BG=" + stats.castBG.toFixed(1) +

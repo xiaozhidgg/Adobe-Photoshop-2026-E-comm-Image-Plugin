@@ -431,10 +431,17 @@ window.Ecom = window.Ecom || {};
   }
 
   async function stepAdjust() {
+    // 刚换完背景时活动层往往是纯色填充层，采样与剪贴必须共用主体 id。
+    var subject = runSubject;
+    if (!subject) {
+      var found = await call(function () { return window.Ecom.ps.findSubjectLayer({}); });
+      if (found.ok) subject = found.data;
+    }
+    var subjectId = subject && typeof subject.id === "number" ? subject.id : null;
     var analysis = null;
     var failText = null;
     if (mod("analyze") && typeof window.Ecom.analyze.subject === "function") {
-      var an = await call(function () { return window.Ecom.analyze.subject(); });
+      var an = await call(function () { return window.Ecom.analyze.subject({ layerId: subjectId }); });
       if (an.ok) {
         // ★ 空值必须归一成 null：undefined 会绕过下面的拒绝判定，又退化回「静默套用全 0」
         analysis = an.data || null;
@@ -461,8 +468,8 @@ window.Ecom = window.Ecom || {};
       return window.Ecom.adjust.apply({
         items: state.adjust.items,
         analysis: analysis,
-        subjectLayerId: subjIdForWait(),
-        subjectLayerName: (runSubject && runSubject.name) || null
+        subjectLayerId: subjectId,
+        subjectLayerName: (subject && subject.name) || null
       });
     });
   }
@@ -525,6 +532,7 @@ window.Ecom = window.Ecom || {};
     });
     // ★ 真机教训（14:33）：烘焙失败不该掐死整条一键流程 —— 蒙版还在、图照样能用，只是没烘焙。
     //   ⇒ warn + 继续，面板写「烘焙失败（流程继续）」，用户可手动「图层>图层蒙版>应用」。
+    if (res && res.aborted) return res;
     if (res && res.ok === false) {
       log("warn", "应用蒙版失败（不中断流程，继续后续步骤）：" + (res.error || ""));
       return { ok: true, data: { applyMaskStep: true, applied: false, reason: "failed", error: String(res.error || ""), layerId: subj.id } };
@@ -532,7 +540,7 @@ window.Ecom = window.Ecom || {};
     return res;
   }
 
-  // ★ A 档（摆正）：只做 |θ|<3° 的小角度微调；判为 confirm / skip 时不动画面。
+  // 单物体按 micro 档微调；多物体由 planObjectRotations 单独判断。
   //   可选步骤 —— 任何失败只 warn + 继续（PLAN-straighten §5.2「可选步骤失败不得掐死流程」）。
   //   检测数学在 src/straighten.js（纯函数），应用侧在 src/straighten-apply.js（旋转 + 回读复核）。
   async function stepStraighten() {
@@ -546,6 +554,7 @@ window.Ecom = window.Ecom || {};
         subjectLayerKind: subj.kind
       });
     });
+    if (res && res.aborted) return res;
     if (res && res.ok === false) {
       log("warn", "自动摆正失败（不中断流程，继续后续步骤）：" + (res.error || ""));
       return { ok: true, data: { applied: false, reason: "failed", error: String(res.error || ""), layerId: subj.id } };
@@ -570,7 +579,15 @@ window.Ecom = window.Ecom || {};
 
   // ★ 用户 m05345：「强行停止」。只置位中止标志 → ps.run 的重试/等待循环立刻收手并返回 aborted；
   //   已发给 PS 的命令无法撤回（历史里可用「回退」或 Ctrl+Z）。这里不动 busy：正在跑的步骤自己会在 finally 里收尾。
+  function stopped(result) {
+    var ps = window.Ecom.ps;
+    if (!(result && result.aborted) && !(ps && ps.isAborted && ps.isAborted())) return false;
+    log("warn", "[强行停止] 已停止后续处理，已完成的修改和导出文件保留");
+    return true;
+  }
+
   function onAbort() {
+    if (!busy) return;
     var ps = window.Ecom.ps;
     if (ps && typeof ps.abortNow === "function") ps.abortNow();
     log("warn", "[强行停止] 已请求停止：正在重试/等待的步骤会在下一步检查时退出；已发出的命令不回滚（可用「回退」或 Ctrl+Z）");
@@ -597,6 +614,7 @@ window.Ecom = window.Ecom || {};
           angleDeg: deg
         });
       });
+      if (stopped(res)) return;
       if (!res || res.ok === false) {
         log("error", "[旋转图层] fail · " + String((res && res.error) || "unknown"));
         return;
@@ -661,6 +679,7 @@ window.Ecom = window.Ecom || {};
       // 若上一次流程刚跑过抠图，PS 可能仍在忙（延迟命令）→ 先等宿主空闲。
       // 不这样做的话连「回退快照」都会记不上（用户日志里就出现过「没有可用的回退快照」）。
       var preIdle = await call(function () { return window.Ecom.ps.waitHostIdle(null, 30000); });
+      if (stopped(preIdle)) return;
       if (!preIdle.ok) {
         log("warn", "[等待] Photoshop 尚在忙（" + preIdle.error + "）→ 继续执行；若本步失败，请稍等几秒再重试");
       } else if (preIdle.data && preIdle.data.waitedMs > 0) {
@@ -671,6 +690,7 @@ window.Ecom = window.Ecom || {};
         return;
       }
       var snap = await call(function () { return window.Ecom.ps.snapshot(); });
+      if (stopped(snap)) return;
       if (snap.ok) {
         snapshotToken = snap.data && snap.data.token;
         log("info", "[快照] ok · 回退点已记录（第 1 步之前）");
@@ -689,7 +709,11 @@ window.Ecom = window.Ecom || {};
           }
           continue;
         }
+        if (stopped()) return;
         var res = await step.run();
+        // Promise 连续解决时 UXP 可能迟迟不派发面板输入。交还一次事件循环再决定是否进入下一步。
+        if (!window.Ecom.ps.isAborted()) await new Promise(function (resolve) { setTimeout(resolve, 32); });
+        if (stopped(res)) return;
         if (res.ok) {
           log("info", "[" + step.label + "] ok · " + summarize(step.key, res));
           // ★ 真机定案（09:46 / 09:55 两轮日志）：removeBackground 是延迟命令，之后的 1~3 分钟里 PS 会把
@@ -702,7 +726,9 @@ window.Ecom = window.Ecom || {};
           return;
         }
       }
+      if (stopped()) return;
       await verifyMaskAtEnd();
+      if (stopped()) return;
       log("info", "=== 一键全流程完成 ===");
     } finally {
       busy = false;
@@ -711,8 +737,8 @@ window.Ecom = window.Ecom || {};
   }
 
   async function onRunModule(key) {
-    window.Ecom.ps.resetAbort();
     if (busy) return;
+    window.Ecom.ps.resetAbort();
     var step = flowEntry(key);
     if (!step) {
       log("error", "未知模块：" + key);
@@ -723,6 +749,7 @@ window.Ecom = window.Ecom || {};
     try {
       forgetRunSubject();
       var res = await step.run();
+      if (stopped(res)) return;
       if (res.ok) log("info", "[" + step.label + "] ok · " + summarize(key, res));
       else log("error", "[" + step.label + "] fail · " + res.error);
     } finally {
@@ -733,8 +760,8 @@ window.Ecom = window.Ecom || {};
 
   // 只读探针（摆正）：跑一轮分析 + 应用后回读，只写日志、不改画面。无画面副作用，故与其它处理器同用 busy 守卫。
   async function onRunProbe() {
-    window.Ecom.ps.resetAbort();
     if (busy) return;
+    window.Ecom.ps.resetAbort();
     var miss = require3("straightenProbe", "run");
     if (miss) {
       log("error", "[只读探针] fail · " + miss.error);
@@ -744,6 +771,7 @@ window.Ecom = window.Ecom || {};
     api.setBusy(true, "只读探针：执行中…");
     try {
       var res = await call(function () { return window.Ecom.straightenProbe.run(); });
+      if (stopped(res)) return;
       if (!res.ok) {
         log("error", "[只读探针] fail · " + res.error);
         return;
@@ -769,8 +797,8 @@ window.Ecom = window.Ecom || {};
   }
 
   async function onRestore() {
-    window.Ecom.ps.resetAbort();
     if (busy) return;
+    window.Ecom.ps.resetAbort();
     if (!snapshotToken) {
       log("error", "没有可用的回退快照（快照在「一键生成全部」开始时创建）。");
       return;

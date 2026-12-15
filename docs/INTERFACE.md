@@ -215,7 +215,7 @@ store.importPresets(state, jsonString)    // → {ok, state, error?}  非法 JSO
 ## 6. `window.Ecom.analyze` —— 主体统计（`src/analyze.js`）
 
 ```js
-analyze.subject()   // → Promise<{ok, error?, data?:{
+analyze.subject(opts) // opts?: { layerId?:number } → Promise<{ok, error?, data?:{
                     //     scope:"subject"|"full",
                     //     bounds:{left,top,right,bottom}, width, height,   // 文档坐标系像素
                     //     meanR, meanG, meanB,        // 0..255
@@ -227,8 +227,8 @@ analyze.subject()   // → Promise<{ok, error?, data?:{
                     //   }}>
 ```
 
-- 实现：`ps.getSubjectPixels()` → 有 `alphaMask` 时只统计蒙版非零像素并 `scope:"subject"`，`bounds` 取蒙版非零区域 bbox；无蒙版时统计全图并 `scope:"full"`。
-- **不得报错**：未抠图时走 `scope:"full"` 回退。
+- 调色按同一主体 id 采样和剪贴。指定 `layerId` 时像素和蒙版都取该层，忽略全透明 RGBA 像素，按 `pixelFrame` 换算文档坐标，`scope:"subject"`。去掉 `documentID` 重试时仍保留 `layerID`。
+- 未指定图层且无蒙版时仍按全图统计，`scope:"full"`；有蒙版时优先统计非零区域。
 
 ## 7. `window.Ecom.cutout` —— 抠图与边缘净化（`src/cutout.js`）
 
@@ -411,7 +411,9 @@ compose.normalize(opts)
 ## 11. `window.Ecom.export` —— 导出（`src/export.js`）
 
 ```js
-export.run(opts)  // opts:{ sizes:[{w,h,label}], quality:0..12, format:"jpg"|"png", outputDir:string|null }
+export.run(opts)  // opts:{ sizes:[{w,h,label}], quality:0..12, format:"jpg"|"png", outputDir:string|null, overwrite?:boolean }
+// 副本只认前后文档列表中的唯一新增 id；不根据名称、活动文档猜测。停止后仍清理已确认的副本。
+// ps.saveDocToFile(id,path,format,quality,overwrite) 只允许明确开启覆盖的首个尺寸覆盖。
 // → Promise<{ok, error?, data?:{
 //     outputDir:string,
 //     files:[{path,bytes,w,h}],
@@ -698,7 +700,7 @@ window.Ecom.straightenApply.run({ subjectLayerId, subjectLayerName, subjectLayer
 //   4. straighten→ Ecom.straightenApply.run({subjectLayerId,...}) // v4 A 档：只做 |θ|<3° 微调（可选）
 //   5. backdrop → Ecom.backdrop.setSolid({hex})   // v3：不再传 name（层名由实现固定为 "背景"）
 //   6. shadow   → Ecom.backdrop.addShadow(state.shadow + subjectLayerId)
-//   7. adjust   → Ecom.analyze.subject() → Ecom.adjust.apply(...)
+//   7. adjust   → Ecom.analyze.subject({layerId:subjectId}) → Ecom.adjust.apply(...)
 //   8. compose  → Ecom.compose.normalize({baseSize, marginPercent, excludeLayerNames:["阴影"],
 //                                          center: state.compose.center})              // v3
 //   9. export   → Ecom.export.run(...)
@@ -816,18 +818,18 @@ window.Ecom.straightenApply.run({ subjectLayerId, subjectLayerName, subjectLayer
 
 ### 15.5.1 `ps.abortNow()` / `ps.resetAbort()` / `ps.isAborted()`（新增）
 
-- `plugin/src/ps.js` 内部维护一个 `ABORTED` 标志；`run()` 的 **每次重试循环开头**、以及 `waitHostIdle` 返回之后各检查一次，置位即返回 `{ok:false, aborted:true, error:"已被用户强行停止（面板「日志」区的「强行停止」）"}`。
+- `plugin/src/ps.js` 内部维护 `ABORTED`；置位后唤醒退避计时器，宿主空闲、蒙版状态与像素轮询以及一键步骤边界检查中止。`run()` 的 **每次重试循环开头**、以及 `waitHostIdle` 返回之后各检查一次，置位即返回 `{ok:false, aborted:true, error:"已被用户强行停止（面板「日志」区的「强行停止」）"}`。
 - 幂等、同步、无副作用：只让"还没发出去的下一步"不再发生。**已经在 PS 里执行的命令不会回滚** —— 面板文案与日志都必须这么写（回滚走「回退」或 Ctrl+Z）。
 - `plugin/index.js` 的 `onAbort()` = `ps.abortNow()` + 一条 warn 日志；它**不动 `busy`** —— 正在跑的步骤自己会在 `finally` 里收尾（否则用户能并发启动第二步）。
-- `onRunAll / onRunModule / onManualRotate / onRunProbe / onRestore` 入口第一件事都是 `ps.resetAbort()`（上一次的"停止"不能污染下一次操作）。
+- `onRunAll / onRunModule / onManualRotate / onRunProbe / onRestore` 入口先检查 `busy`，通过后再 `ps.resetAbort()`（上一次的"停止"不能污染下一次操作）。
 - 面板：`plugin/src/ui.js` `buildLog()` 新建「强行停止」按钮（不 `reg()`），`setBusy()` 末尾单独管它的禁用状态（`disabled = !busy`）—— 其余按钮在 busy 时全禁用，它反过来只在 busy 时可点。
 
 ### 15.5.2 重复抠图：先删旧蒙版再跑链
 
 根因（真机 2026-10-19 10:42:12~10:42:37）：图层已有图层蒙版时，抠图链里的 `make(userMaskEnabled:revealSelection)` 被 PS 回 `命令"建立:"当前不可用`；`ps.js` 的 `BUSY_RE` 把这句当"宿主忙"，于是整条 `rasterize + autoCutout` 被重跑 6 次（逐次退避到 5s），大图上反复重建把 PS 拖崩。
 
-- `cutout.remove()` 在跑链之前：`ps.hasUserMask(subject.id, 8000, subject.name)` → 若 `hasMask` 为真，先 `ps.run(deleteMaskChain(), {label:"电商图片制作 · 清除旧蒙版", busyRetries:3, busyBudgetMs:20000})`（`deleteMaskChain` = `{_obj:"delete",_target:[{_ref:"channel",_enum:"channel",_value:"mask"}]}`，明确指向 mask 通道，不是当前通道）。
-- 删不掉 ⇒ `ok:false`，错误「旧图层蒙版删不掉（…）—— 请手动删掉该图层的蒙版后重试」；**不带着旧蒙版硬跑**。
+- `cutout.remove()` 在跑链之前：`ps.hasUserMask(subject.id, 8000, subject.name)` → 若 `hasMask` 为真，先 `ps.run(deleteMaskChain(subject.id), {label:"电商图片制作 · 清除旧蒙版", busyRetries:3, busyBudgetMs:20000})`（`deleteMaskChain` 先按 id 选中主体，再发 `{_obj:"delete",_target:[{_ref:"channel",_enum:"channel",_value:"mask"}]}`，明确指向 mask 通道，不是当前通道）。
+- 删不掉 ⇒ `ok:false`，错误「旧图层蒙版删不掉（…）—— 请手动删掉该图层的蒙版后重试」；**不带着旧蒙版硬跑**。近空蒙版删除失败同样停止；预检返回不同图层 id 时不删除。
 - 读不到蒙版状态（`!ok`）⇒ 只写 warn 并按无蒙版继续（不阻断正常流程）。
 - 自检：`verify/cutout-automask-check.js` 的第 4 组场景断言「发了『清除旧蒙版』步骤」「`delete` 出现在 `make` 之前」「删旧蒙版也不是靠停用蒙版」。
 

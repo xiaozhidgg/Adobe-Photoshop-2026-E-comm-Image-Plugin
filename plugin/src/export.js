@@ -24,17 +24,38 @@ window.Ecom = window.Ecom || {};
     var out = [];
     try {
       var m = ps.require();
-      var docs = m.app.documents || [];
-      for (var i = 0; i < docs.length; i++) out.push({ id: docs[i].id, name: String(docs[i].title || docs[i].name || "") });
-    } catch (e) { /* 读不到就返回空，由调用方回退 */ }
+      var docs = m.app.documents;
+      if (!docs) return null;
+      for (var i = 0; i < docs.length; i++) {
+        var id = docs[i].id;
+        if (typeof id !== "number") return null;
+        out.push(id);
+      }
+    } catch (e) { return null; }
     return out;
   }
 
-  async function exportOne(ps, docId, size, format, quality, outPath, baseName) {
+  function stopped(ps) { return typeof ps.isAborted === "function" && ps.isAborted(); }
+  function cancelled() { return { ok: false, aborted: true, error: "导出已停止" }; }
+
+  // 停止后 ps.run 会拒绝新命令。仅对已确认归本次导出所有的副本执行清理。
+  async function closeCopy(ps, id) {
+    try {
+      var r = await ps.runRaw([{
+        _obj: "close", _target: { _ref: "document", _id: id },
+        saving: { _enum: "saving", _value: "no" }
+      }]);
+      var bad = r.ok && ps.firstErrorItem(r.data && r.data.results);
+      if (!r.ok || bad) ps.log("warn", "关闭副本 " + id + " 失败：" + (bad ? ps.describeErrorItem(bad) : r.error));
+    } catch (e) { ps.log("warn", "关闭副本 " + id + " 异常：" + String(e)); }
+  }
+
+  async function exportOne(ps, docId, size, format, quality, outPath, baseName, overwrite) {
     var label = size.w + "x" + size.h;
     var copyName = "ecom_tmp_" + label;
     var copyId = null;
     var before = docIds(ps);
+    if (!before || before.indexOf(docId) < 0) return { ok: false, error: "无法确认导出前文档列表，已停止复制" };
     try {
       var dup = await ps.run([{
         _obj: "duplicate",
@@ -43,26 +64,14 @@ window.Ecom = window.Ecom || {};
       }], { history: "normal", preserveSelection: false, label: "电商图片制作 · 导出副本 " + label });
       if (!dup.ok) return { ok: false, error: "复制文档失败：" + dup.error };
 
+      // 名称可能重复，活动文档也可能已切换。绝不将既有文档交给 finally 关闭。
       var after = docIds(ps);
-      var beforeIds = {};
-      for (var i = 0; i < before.length; i++) beforeIds[before[i].id] = true;
-      for (var j = 0; j < after.length; j++) {
-        if (!beforeIds[after[j].id]) { copyId = after[j].id; break; }
+      var added = after && after.filter(function (id) { return before.indexOf(id) < 0; });
+      if (!added || added.length !== 1 || added[0] === docId) {
+        return { ok: false, error: "无法唯一确认导出副本，未修改或关闭任何候选文档，请检查文档列表" };
       }
-      if (copyId === null) {
-        for (var k = 0; k < after.length; k++) {
-          if (after[k].name === copyName) { copyId = after[k].id; break; }
-        }
-      }
-      if (copyId === null) {
-        try {
-          copyId = ps.require().app.activeDocument.id;
-          ps.log("warn", "未能通过文档列表差集定位副本，改用当前激活文档 id=" + copyId);
-        } catch (eAct) {
-          return { ok: false, error: "无法定位导出的副本文档" };
-        }
-      }
-      if (copyId === docId) return { ok: false, error: "副本定位错误：拿到了原文档 id，已中止以免改动原图" };
+      copyId = added[0];
+      if (stopped(ps)) return cancelled();
 
       // flatten 失败不中止（单图层文档可能没得合并）
       var flat = await ps.runRaw([{ _obj: "flattenImage", _target: { _ref: "document", _id: copyId } }]);
@@ -71,6 +80,7 @@ window.Ecom = window.Ecom || {};
           (flat.ok ? ps.describeErrorItem(ps.firstErrorItem(flat.data.results)) : flat.error));
       }
 
+      if (stopped(ps)) return cancelled();
       var fin = await ps.run([
         selectDoc(copyId),
         {
@@ -82,7 +92,8 @@ window.Ecom = window.Ecom || {};
       if (!fin.ok) return { ok: false, error: fin.error };
 
       // ★ 第 7 轮：另存改走 ps.saveDocToFile（DOM saveAs / 会话令牌 / 路径字面量三级降级，各自落日志）
-      var sv = await ps.saveDocToFile(copyId, outPath, format, quality);
+      if (stopped(ps)) return cancelled();
+      var sv = await ps.saveDocToFile(copyId, outPath, format, quality, overwrite);
       if (!sv.ok) return { ok: false, error: sv.error };
 
       var bytes = await ps.fileSize(outPath);
@@ -91,14 +102,7 @@ window.Ecom = window.Ecom || {};
       var msg = e && e.message ? e.message : String(e);
       return { ok: false, error: "导出 " + label + " 失败：" + msg };
     } finally {
-      if (copyId !== null && copyId !== docId) {
-        var c = await ps.run([{
-          _obj: "close",
-          _target: { _ref: "document", _id: copyId },
-          saving: { _enum: "saving", _value: "no" }
-        }], { history: "normal", preserveSelection: false, label: "电商图片制作 · 关闭副本" });
-        if (!c.ok) ps.log("warn", "关闭副本 " + copyId + " 失败：" + c.error);
-      }
+      if (copyId !== null && copyId !== docId) await closeCopy(ps, copyId);
     }
   }
 
@@ -164,6 +168,7 @@ window.Ecom = window.Ecom || {};
       ps.log("info", "导出命名：" + (overwrite ? "覆盖原文件（首个尺寸写回原名，其余 -ps-N）" : "原名-ps-N（不覆盖、不新建文件夹）") + "；目录 " + dir);
       var i;
       for (i = 0; i < sizes.length; i++) {
+        if (stopped(ps)) break;
         var s = sizes[i] || {};
         var w = Math.round(Number(s.w));
         var h = Math.round(Number(s.h));
@@ -181,12 +186,13 @@ window.Ecom = window.Ecom || {};
         }
         var outPath = dir.replace(/\\+$/, "") + "\\" + fileName;
         ps.log("info", "导出 " + label + " → " + outPath);
-        var one = await exportOne(ps, docId, { w: w, h: h }, format, quality, outPath, fileName);
+        var one = await exportOne(ps, docId, { w: w, h: h }, format, quality, outPath, fileName, overwrite && i === 0);
         if (one.ok) files.push({ path: one.data.path, bytes: one.data.bytes, w: one.data.w, h: one.data.h });
         else failures.push({ size: label, error: one.error });
       }
 
       var data = { outputDir: dir, files: files, failures: failures, overwrite: overwrite, naming: overwrite ? "覆盖原文件" : "原名-ps-N" };
+      if (stopped(ps)) return { ok: false, aborted: true, error: "导出已停止，已完成 " + files.length + " 个文件", data: data };
       if (!files.length) {
         return {
           ok: false,

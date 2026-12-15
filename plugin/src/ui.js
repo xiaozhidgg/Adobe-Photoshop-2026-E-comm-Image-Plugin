@@ -729,13 +729,19 @@ window.Ecom = window.Ecom || {};
       });
       // ★ 用户 m05345：卡住时的逃生阀。只置位中止标志，真正的退出发生在 ps.run 的重试/等待循环里；
       //   不 reg()，因为它要在 busy 时【可用】（setBusy 末尾单独管它的禁用状态）。
-      inner.btnStop = button(row, "强行停止", true);
-      inner.btnStop.title = "停止当前正在跑的步骤：重试与等待循环会立刻放弃；已发给 PS 的命令不会回滚（可用「回退」或 Ctrl+Z）";
+      inner.btnStop = el("button", "btn btn-small", "强行停止");
+      row.appendChild(inner.btnStop);
+      inner.btnStop.title = "停止重试和后续步骤。Photoshop 正在执行的命令需等待返回，已有修改不会回滚";
       inner.btnStop.disabled = true;
-      inner.btnStop.addEventListener("click", function () {
+      function requestStop(event) {
+        if (!busy || inner.btnStop.disabled || (event && event.button > 0)) return;
+        // 宿主切换模态状态可能打断按下到抬起之间的 click；键盘激活仍走 click。
+        inner.btnStop.disabled = true;
         fire("onAbort");
-        pushLog("warn", "已按下「强行停止」：正在跑的重试/等待循环会在下一步检查时退出");
-      });
+        if (statusText) statusText.textContent = "正等待 Photoshop 返回，随后停止…";
+      }
+      inner.btnStop.addEventListener("pointerdown", requestStop);
+      inner.btnStop.addEventListener("click", requestStop);
       // 只读探针（摆正）：只写日志、不改画面（后续「一键摆正」的取证前置）
       var probe = button(row, "探针（只读）", true);
       probe.title = "只读探针：取像素 → 数学分析 → 探测事件名可用性；只写日志，不改画面";

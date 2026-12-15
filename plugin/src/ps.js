@@ -325,9 +325,13 @@ window.Ecom = window.Ecom || {};
 
   // 只做 modal 包装，不做错误项检测（供需要逐项容错的模块使用）
   async function runRaw(descriptors) {
+    // 已定位的临时文档在 finally 仍要关闭。其余原始命令（含调色）都服从停止请求。
+    var cleanup = descriptors && descriptors.length === 1 && descriptors[0]._obj === "close";
+    if (ABORTED && !cleanup) return abortResult();
     var m = mods();
     try {
       var results = await enterModal(DEFAULT_COMMAND, function () {
+        if (ABORTED && !cleanup) throw new Error(ABORT_ERR);
         return m.action.batchPlay(descriptors, {});
       });
       return { ok: true, data: { results: results || [] } };
@@ -367,10 +371,17 @@ window.Ecom = window.Ecom || {};
   // ★ 用户 m05345：「强行停止」逃生阀。置位后 run() 的重试循环、waitHostIdle 的轮询立刻放弃，
   //   不再把重试预算跑完（真机上曾一路重试到 PS 崩溃）。每次新操作开始时由 index.js 清零。
   var ABORTED = false;
-  function abortNow() { ABORTED = true; }
+  var pendingDelays = [];
+  function abortNow() {
+    ABORTED = true;
+    // 唤醒正在退避的操作，不取消已提交给 Photoshop 的命令。
+    pendingDelays.slice().forEach(function (wake) { wake(); });
+  }
   function resetAbort() { ABORTED = false; }
   function isAborted() { return ABORTED; }
   var ABORT_ERR = "已被用户强行停止（面板「日志」区的「强行停止」）";
+
+  function abortResult() { return { ok: false, aborted: true, error: ABORT_ERR }; }
 
   async function run(descriptors, opts) {
     // ★ 调用方可覆盖：抠图第二跳（建蒙版）必须等第一跳 removeBackground 算完 ——
@@ -381,8 +392,10 @@ window.Ecom = window.Ecom || {};
     var attempt = 0;
     var lockTried = false;
     for (;;) {
-      if (ABORTED) return { ok: false, aborted: true, error: ABORT_ERR };
+      if (ABORTED) return abortResult();
       var r = await runOnce(descriptors, opts);
+      // 成功的 duplicate 仍须交给调用方定位并关闭副本。
+      if (ABORTED && !r.ok) return abortResult();
       if (r.ok || attempt >= maxRetries || !isBusy(r.error) || !busySafeToRetry(r.data ? r.data.results : null)) {
         if (!r.ok && /modal state/i.test(String(r.error || ""))) {
           r.error = r.error + "（PS 里有未结束的模态对话框/变换会话：请在 PS 里按 Esc 或回车结束它，再重跑本步）";
@@ -423,7 +436,7 @@ window.Ecom = window.Ecom || {};
       }
       log("warn", label + " 被 PS 拒（宿主仍在忙）→ 等空闲后整条链重跑（第 " + (attempt + 1) + " 次重试）：" + r.error);
       var idle = await waitHostIdle(null, budgetMs);
-      if (ABORTED) return { ok: false, aborted: true, error: ABORT_ERR };
+      if (ABORTED) return abortResult();
       if (!idle.ok) {
         log("error", "等待宿主空闲失败，放弃重跑本步：" + idle.error);
         return r;
@@ -461,6 +474,7 @@ window.Ecom = window.Ecom || {};
           token = await executionContext.hostControl.suspendHistory({ documentID: doc.id, name: label });
         }
         try {
+          if (ABORTED) throw new Error(ABORT_ERR);
           return await m.action.batchPlay(list, {});
         } finally {
           if (token !== null) {
@@ -667,8 +681,12 @@ window.Ecom = window.Ecom || {};
       });
       if (!r.ok) { errs.push(forms[fi].name + "：" + r.error); continue; }
       var chk = await hasUserMask(layerId, 8000, nameHint);
-      if (!(chk.ok && chk.data && chk.data.hasMask === true)) {
-        log("info", "应用蒙版生效形式 = " + forms[fi].name + "（整层 get 已读不到蒙版" + (chk.ok ? "" : "；回读误差=" + chk.error) + "）");
+      if (!chk.ok || !chk.data || typeof chk.data.hasMask !== "boolean") {
+        if (ABORTED) return abortResult();
+        return { ok: false, error: "应用蒙版后无法确认结果，停止重复应用：" + (chk.error || "蒙版状态未知") };
+      }
+      if (!chk.data.hasMask) {
+        log("info", "应用蒙版生效形式 = " + forms[fi].name + "（整层 get 确认无蒙版）");
         return { ok: true, data: { form: forms[fi].name, maskGone: true } };
       }
       errs.push(forms[fi].name + "：命令通过但整层 get 仍读到蒙版（userMaskEnabled=" + String(chk.data.maskEnabled) + "）");
@@ -1047,7 +1065,17 @@ window.Ecom = window.Ecom || {};
   }
 
   function sleep(ms) {
-    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+    if (ABORTED) return Promise.resolve();
+    return new Promise(function (resolve) {
+      var timer = setTimeout(wake, ms);
+      function wake() {
+        clearTimeout(timer);
+        var i = pendingDelays.indexOf(wake);
+        if (i >= 0) pendingDelays.splice(i, 1);
+        resolve();
+      }
+      pendingDelays.push(wake);
+    });
   }
 
   // 忙类错误（含 Unknown layer）退避重试后才认输；预算耗尽同样如实返回失败。
@@ -1057,7 +1085,9 @@ window.Ecom = window.Ecom || {};
     var waited = 0;
     var healed = false;
     for (;;) {
+      if (ABORTED) return abortResult();
       var r = await readUserMask(layerId);
+      if (ABORTED) return abortResult();
       if (r.ok) {
         if (r.data) r.data.layerId = layerId;
         if (attempt > 0) log("info", "读取蒙版像素在第 " + (attempt + 1) + " 次尝试后成功（累计等待 " + waited + "ms）");
@@ -1093,6 +1123,7 @@ window.Ecom = window.Ecom || {};
       ? [{ _ref: "layer", _enum: "ordinal", _value: "targetEnum" }]
       : [{ _ref: "layer", _id: layerId }];
     for (;;) {
+      if (ABORTED) return abortResult();
       var idle = false;
       try {
         var res = await readBatchPlay([{ _obj: "get", _target: target }]);
@@ -1102,6 +1133,7 @@ window.Ecom = window.Ecom || {};
       } catch (e) {
         lastErr = "读取图层状态失败：" + errText(e);
       }
+      if (ABORTED) return abortResult();
       if (idle) {
         if (attempt > 0) log("info", "宿主已空闲：等了 " + waited + "ms（探测 " + (attempt + 1) + " 次）→ 继续后续步骤");
         return { ok: true, data: { waitedMs: waited, attempts: attempt + 1 } };
@@ -1190,7 +1222,9 @@ window.Ecom = window.Ecom || {};
     var waited = 0;
     var healed = false;
     for (;;) {
+      if (ABORTED) return abortResult();
       var last = await hasUserMaskOnce(layerId, false);
+      if (ABORTED) return abortResult();
       if (last.ok) {
         if (last.data) last.data.layerId = layerId;
         if (attempt > 0) log("info", "读取蒙版状态在第 " + (attempt + 1) + " 次尝试后成功（累计等待 " + waited + "ms）");
@@ -1237,12 +1271,14 @@ window.Ecom = window.Ecom || {};
   async function getUserMaskCoverage(layerId, busyBudgetMs, nameHint) {
     // 先用 hasUserMask 判定：无蒙版时必须直接返回 hasMask:false，【不要】去调 imaging.getLayerMask —— 真机取证无蒙版时它抛异常。
     var has = await hasUserMask(layerId, busyBudgetMs, nameHint);
+    if (has.aborted) return has;
     if (has.ok && has.data && has.data.layerId) layerId = has.data.layerId;   // 自愈后的新 id 后面接着用
     if (!has.ok) {
       // 兜底（PS 2026 真机实测）：状态判定被拒时直接试读蒙版像素 —— 读得到就说明蒙版存在，顺便拿到覆盖率；
       //   读不到（无蒙版时 getLayerMask 抛异常）就按「无蒙版」处理，而不是把整条一键流程判成失败。
       log("warn", "蒙版状态判定失败，改用「直接读蒙版像素」兜底：" + has.error);
       var direct = await readUserMaskRetry(layerId, busyBudgetMs, nameHint);
+      if (direct.aborted) return direct;
       if (direct.ok) {
         return { ok: true, data: { hasMask: true, coverage: direct.data.coverage, maskEnabled: null, maskWidth: direct.data.width, maskHeight: direct.data.height } };
       }
@@ -1255,6 +1291,7 @@ window.Ecom = window.Ecom || {};
       //   所以状态说「无蒙版」时再做一次便宜的像素探测（预算封顶 4s）：读得到就以像素为准。
       var probeBudget = (typeof busyBudgetMs === "number" && busyBudgetMs > 0) ? Math.min(busyBudgetMs, 4000) : 4000;
       var probe = await readUserMaskRetry(layerId, probeBudget, nameHint);
+      if (probe.aborted) return probe;
       if (probe.ok) {
         log("warn", "整层 get 报「无蒙版」，但真读到蒙版像素（" + probe.data.width + "x" + probe.data.height +
           "，非零占比 " + (Math.round(probe.data.coverage * 10000) / 100) + "%）→ 以像素证据为准");
@@ -1263,6 +1300,7 @@ window.Ecom = window.Ecom || {};
       return { ok: true, data: { hasMask: false, coverage: null, maskEnabled: has.data.maskEnabled } };
     }
     var r = await readUserMaskRetry(layerId, busyBudgetMs, nameHint);
+    if (r.aborted) return r;
     if (!r.ok) {
       // ★ 真机取证（17:48:04）：整层 get 已【正面确认】蒙版存在（userMaskEnabled / hasUserMask 均为 true），
       //   此时灰度像素读取失败只说明「量不出覆盖率」，【不能】据此把抠图判成失败 —— 那正是「一键卡在抠图」的第二条路径。
@@ -1526,6 +1564,7 @@ window.Ecom = window.Ecom || {};
         rounds++;
         var sawBusy = false;
         for (var ci = 0; ci < bgCands.length; ci++) {
+          if (ABORTED) return abortResult();
           if (dead[ci]) continue;
           var cand = bgCands[ci];
           var rCand = await run(cand.list, {
@@ -1824,12 +1863,9 @@ window.Ecom = window.Ecom || {};
           wrap = await m.imaging.getPixels(opt1);
         } catch (eDocId) {
           log("warn", "getPixels 带 documentID=" + docRes.data.id + " 被拒，退回不带 documentID 的原形式：" + errText(eDocId));
-          wrap = await m.imaging.getPixels({
-            targetSize: { height: maxDim },
-            applyAlpha: alphaOn,
-            colorSpace: "RGB",
-            componentSize: 8
-          });
+          // 只去掉 documentID，保留 layerID，避免悄悄改读整张合成图。
+          delete opt1.documentID;
+          wrap = await m.imaging.getPixels(opt1);
         }
         return { wrap: wrap, px: await extractPixelBuffer(wrap) };
       });
@@ -1891,7 +1927,7 @@ window.Ecom = window.Ecom || {};
       // 换算依据就是这里定下的取景框。
       var pixelFrame = null;
       var pixelFrameNote = "未知";
-      var layerRes = await activeLayer();
+      var layerRes = layerId === null ? await activeLayer() : { ok: true, data: { id: layerId } };
       // ★ 缺陷 7（2026-10-16 真机 14:48）：没有图层蒙版时 pixelFrame 一直是 null，但带 layerID 的像素网格
       //   其实是【该图层 bounds】区域（实测网格 637×1024 ≈ 图层 bounds 1358×2167 等比 642×1024），
       //   逐物体摆正于是把网格当整幅画布换算选区（x 1844/637、y 4096/1024 两轴还不等比）⇒ 选区落到错误
@@ -2153,7 +2189,7 @@ window.Ecom = window.Ecom || {};
   //   被 PS 27.1 拒绝：Error: invalid file token used —— UXP 的 AM 要的是「文件令牌」而非路径字面量。
   //   本函数三级降级并落日志自证：① DOM doc.saveAs.jpg(entry) ② batchPlay in:<会话令牌>
   //   ③ batchPlay 旧路径字面量三形式。哪一级生效都会写进 ecom-debug.log。
-  async function fileEntryForPath(nativeFilePath) {
+  async function fileEntryForPath(nativeFilePath, overwrite) {
     var m = mods();
     if (!m.uxp || !m.uxp.storage || !m.uxp.storage.localFileSystem) {
       return { ok: false, error: "UXP 文件系统不可用（localFileSystem 缺失）" };
@@ -2167,21 +2203,27 @@ window.Ecom = window.Ecom || {};
     var pr = await resolveEntryByNativePath(fsMod, parentPath);
     if (!pr.ok) return { ok: false, error: "打开目标目录失败：" + pr.errors.join("；") };
     var file = null;
-    try { file = await pr.entry.createFile(fileName, { overwrite: true }); }
+    if (ABORTED) return abortResult();
+    try { file = await pr.entry.createFile(fileName, { overwrite: overwrite }); }
     catch (eCreate) {
+      if (!overwrite) return { ok: false, error: "创建新导出文件失败（禁止覆盖）：“" + fileName + "” " + errText(eCreate) };
       try { file = await pr.entry.getEntry(fileName); } catch (eGet) { file = null; }
       if (!file) return { ok: false, error: "创建目标文件失败：" + errText(eCreate) };
     }
     return { ok: true, data: { entry: file, fs: fsMod } };
   }
 
-  async function saveDocToFile(docId, nativeFilePath, format, quality) {
+  async function saveDocToFile(docId, nativeFilePath, format, quality, overwrite) {
     var m = mods();
     var isPng = format === "png";
     var asObj = isPng
       ? { _obj: "PNGFormat", compression: 6, method: 0 }
       : { _obj: "JPEG", extendedQuality: quality, matteType: { _enum: "matteColor", _value: "white" }, embedProfiles: true };
-    var exp = await fileEntryForPath(nativeFilePath);
+    if (ABORTED) return abortResult();
+    var exp = await fileEntryForPath(nativeFilePath, overwrite === true);
+    // 未获准覆盖时必须拿到新建条目，不能回退到可能覆盖同名文件的裸路径。
+    if (!exp.ok && overwrite !== true) return exp;
+    if (ABORTED) return abortResult();
     if (exp.ok) {
       var docObj = null;
       try {
@@ -2190,11 +2232,14 @@ window.Ecom = window.Ecom || {};
       } catch (eDocs) { docObj = null; }
       if (docObj) {
         try {
-          await modal("电商图片制作 · 另存（DOM）", async function () {
+          var saved = await modal("电商图片制作 · 另存（DOM）", async function () {
+            if (ABORTED) throw new Error(ABORT_ERR);
             if (isPng) await docObj.saveAs.png(exp.data.entry, { compression: 6, method: "quick" }, true);
             else await docObj.saveAs.jpg(exp.data.entry, { quality: quality }, true);
             return true;
           });
+          // modal 把异常包装成 ok:false；仅靠 catch 会把写入失败误报成成功。
+          if (!saved.ok) throw new Error(saved.error);
           log("info", "另存生效形式 = DOM saveAs." + (isPng ? "png" : "jpg") + " → " + nativeFilePath);
           return { ok: true, data: { path: nativeFilePath, method: "dom-saveAs" } };
         } catch (eDom) {
@@ -2206,6 +2251,7 @@ window.Ecom = window.Ecom || {};
     } else {
       log("warn", "DOM saveAs 跳过（取文件 entry 失败）：" + exp.error);
     }
+    if (ABORTED) return abortResult();
     if (exp.ok && typeof exp.data.fs.createSessionToken === "function") {
       try {
         var token = await exp.data.fs.createSessionToken(exp.data.entry);

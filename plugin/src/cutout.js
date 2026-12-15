@@ -1,14 +1,6 @@
 // Ecom.cutout —— 抠图与边缘净化（INTERFACE §7）
-// 主路径＝真机实测可用的 removeBackground 事件（第 6 轮追加 A：PS 2026 ExecuteAction 实测一步建好图层蒙版，
-//   bounds 与 autoCutout 选区逐位相同 1240,610,2925,1176）；被拒时回退＝autoCutout 等价链（手册 A1b 逐字取证）：
-//   select 主体层 → rasterizeLayer → autoCutout{sampleAllLayers:false}
-//   → [contract 选区] → [feather 选区] → make channel mask revealSelection
-//   → deselect 取消选区（第 6 轮真机取证：这一步【绝不能】用 delete，见下）
-// ★ 链尾为什么是 deselect 而不是 delete channel targetEnum（第 6 轮真机受控实验 A/B/C/D 四组）：
-//   make … at:{_ref:"channel",_enum:"channel",_value:"mask"} 之后【当前通道就是刚建好的图层蒙版】，
-//   因此 delete targetEnum 删掉的是蒙版本身（hasUserMask 由 true 变 false；带不带 apply 都一样），
-//   抠图于是从未生效、且一键流程会在下一步 refine（依赖蒙版）立刻停。
-//   旧注释「delete 不可省，否则弹原生对话框卡死」已被实验证伪：deselect 同样不弹对话框，且蒙版保持 true。
+// 主路为选区 + 启用蒙版；removeBackground 仅在主路被拒时兜底。
+// 删除旧蒙版、取消选区和应用蒙版是三种不同操作。
 window.Ecom = window.Ecom || {};
 
 (function () {
@@ -24,9 +16,7 @@ window.Ecom = window.Ecom || {};
     return { _obj: "select", _target: [{ _ref: "layer", _id: id }] };
   }
 
-  // 抠图链本身【只有一种形状】：算选区 → 建图层蒙版 → deselect。
-  //   面板开关「抠图后自动应用蒙版」不改变这条链，只在链跑完之后决定「要不要把刚建好的蒙版启用」
-  //   （用户原话：「扣完图不是会新建一个蒙版吗，如果勾选了选项就自动应用这个蒙版」）。
+  // 两种 autoMask 设置共用抠图链，是否烘焙由编排层决定。
   function buildCutoutChain(docId, subjectLayerId, contractPx, featherPx, sampleAllLayers) {
     var chain = [];
     chain.push(selectLayer(subjectLayerId));
@@ -64,10 +54,12 @@ window.Ecom = window.Ecom || {};
     return chain;
   }
 
-  // 显式意图：删除【图层蒙版】本身（不是选区）—— 只用于「autoCutout 造出近空蒙版，回退前先清掉」。
-  // 这里保留 delete 是安全的：误删蒙版的是 targetEnum 形式（当前通道 = 蒙版），而本描述符明确指向 mask 通道。
-  function deleteMaskChain() {
-    return [{ _obj: "delete", _target: [{ _ref: "channel", _enum: "channel", _value: "mask" }] }];
+  // mask 是当前层的通道。预检按 id 读取不会激活该层，所以必须在同一批次先选主体。
+  function deleteMaskChain(layerId) {
+    return [
+      { _obj: "select", _target: [{ _ref: "layer", _id: layerId }], makeVisible: false },
+      { _obj: "delete", _target: [{ _ref: "channel", _enum: "channel", _value: "mask" }] }
+    ];
   }
 
   // 第 6 轮追加 A：真机实测 removeBackground 是真实 AM 事件（不是 UXP 通知事件名），一步建好图层蒙版。
@@ -123,7 +115,7 @@ window.Ecom = window.Ecom || {};
   async function readCoverage(layerId, ps, nameHint) {
     // ★ m03578：读蒙版一律带图层名字 —— rasterizeLayer 会换 id，ps 侧靠名字把 id 自愈回去（ps.js selfHealLayerId）。
     var cov = await ps.getUserMaskCoverage(layerId, CUTOUT_BUSY_BUDGET_MS, nameHint);
-    if (!cov.ok) return { ok: false, error: cov.error };
+    if (!cov.ok) return cov;
     return { ok: true, data: cov.data };
   }
 
@@ -151,15 +143,7 @@ window.Ecom = window.Ecom || {};
       if (!layerRes.ok) return { ok: false, error: layerRes.error };
       var subject = layerRes.data;
 
-      // ★ 面板开关「抠图后自动应用蒙版」= state.cutout.autoMask（默认开）只决定【蒙版建好之后要不要启用】，
-      //   抠图链本身两种模式完全一样 —— 见本函数末尾的 setMaskEnabledChain 调用。
-
-      // ★ 用户 m03446：「先恢复刚开始对话的那个无蒙版抠图的代码，再加上现在这个保留蒙版的功能」
-      //   → 主路先用 removeBackground 把背景像素擦掉（原始做法、用户认可的结果），
-      //     成功后再用同一条选区链给主体层 make 出图层蒙版（「保留蒙版」：可见、可回读、可羽化）。
-      //   两条链的选区逐位一致（第 6 轮实测），组合起来不损失精度。真机事实（副本实测）：removeBackground
-      //   自己【不建蒙版】（跑完四个图层 mask 全 none，只有 bounds 变化）—— 蒙版是第二跳 make 出来的。
-      //   任一跳被拒都继续往下走（保留已拿到的那一跳的结果），两跳都失败才判失败。
+      // 单跑只建蒙版，autoMask 仅传递后续烘焙意图。
       var method = "";
       var pixelCut = false;
 
@@ -171,9 +155,13 @@ window.Ecom = window.Ecom || {};
       var oldMask = (typeof ps.hasUserMask === "function")
         ? await ps.hasUserMask(subject.id, 8000, subject.name)
         : { ok: false, error: "宿主没有提供 hasUserMask" };
+      if (oldMask.aborted) return oldMask;
+      if (oldMask.ok && oldMask.data && typeof oldMask.data.layerId === "number" && oldMask.data.layerId !== subject.id) {
+        return { ok: false, error: "抠图：蒙版预检的图层 id 已改变，已停止以免误删，请重新选择主体层" };
+      }
       if (oldMask.ok && oldMask.data && oldMask.data.hasMask) {
         ps.log("info", "抠图：图层「" + subject.name + "」已有图层蒙版 → 重新抠图前先删掉（否则建蒙版会被 PS 判为不可用）");
-        var rDel = await ps.run(deleteMaskChain(), {
+        var rDel = await ps.run(deleteMaskChain(subject.id), {
           history: "suspend", preserveSelection: true, label: "电商图片制作 · 清除旧蒙版",
           lockProbeLayerId: subject.id, lockProbeLayerName: subject.name,
           busyRetries: 3, busyBudgetMs: 20000
@@ -195,6 +183,7 @@ window.Ecom = window.Ecom || {};
         history: "suspend", preserveSelection: true, label: "电商图片制作 · 抠图（选区+蒙版）",
         busyRetries: 10, busyBudgetMs: 120000
       });
+      if (r.aborted) return r;
       if (r.ok) {
         method = "mask";
         ps.log("info", "抠图主路：图层「" + subject.name + "」已按选区删背景并建好图层蒙版（按设置" +
@@ -210,6 +199,7 @@ window.Ecom = window.Ecom || {};
           history: "suspend", preserveSelection: true, label: "电商图片制作 · 抠图（移除背景兜底）",
           busyRetries: 6, busyBudgetMs: 60000
         });
+        if (rBg.aborted) return rBg;
         if (rBg.ok) {
           pixelCut = true;
           r = rBg;
@@ -245,7 +235,8 @@ window.Ecom = window.Ecom || {};
       // 裁到剩余预算，日志里的「上限」现在是真的上限。
       async function settleHost(ps, layerId, why) {
         // ★ 用户 m03252：不要等那么久。300s → 30s：等不到就交给 ps.run() 的「轮询退避 + 重跑」（已提到 8 次）。
-    var idle = await ps.waitHostIdle(layerId, 30000);
+        var idle = await ps.waitHostIdle(layerId, 30000);
+        if (idle.aborted) return idle;
         if (!idle.ok) {
           ps.log("warn", "等待 Photoshop 完成" + why + "失败（" + idle.error + "）→ 继续，读数可能不准");
         } else if (idle.data && idle.data.waitedMs > 0) {
@@ -257,8 +248,10 @@ window.Ecom = window.Ecom || {};
       var usedFallback = false;
       var coverage = null;
       if (r.ok) {
-        await settleHost(ps, subject.id, "抠图运算");
-        var cov = await readCoverage(subject.id, ps);
+        var ready = await settleHost(ps, subject.id, "抠图运算");
+        if (ready.aborted) return ready;
+        var cov = await readCoverage(subject.id, ps, subject.name);
+        if (cov.aborted) return cov;
         // ★ 覆盖率终于量得出来了（09:32:43 那条 bug 修好后）→ 它是最便宜的自证：
         //   占比≈1 说明蒙版几乎整张画布都保留 = 抠图没切掉任何东西（用户会看到「没有应用蒙版」的表象）。
         if (cov.ok && cov.data.coverage !== null && cov.data.coverage > 0.98) {
@@ -290,10 +283,10 @@ window.Ecom = window.Ecom || {};
         if (r.ok) {
           ps.log("warn", "抠图蒙版非零占比 " + coverage + "（近空，method=" + method + "），回退 sampleAllLayers:true");
           ps.log("info", "回退前显式删除近空图层蒙版（意图：清掉全隐藏蒙版以免图层看起来消失；_target=mask 通道，不是选区）");
-          var delRes = await ps.run(deleteMaskChain(), {
+          var delRes = await ps.run(deleteMaskChain(subject.id), {
             history: "suspend", preserveSelection: true, label: "电商图片制作 · 清除空蒙版"
           });
-          if (!delRes.ok) ps.log("warn", "清除空蒙版失败：" + delRes.error);
+          if (!delRes.ok) return { ok: false, error: "清除空蒙版失败，已停止重抠：" + delRes.error };
         }
 
         method = "autoCutout";
@@ -311,8 +304,10 @@ window.Ecom = window.Ecom || {};
           };
         }
 
-        await settleHost(ps, subject.id, "回退抠图运算");
-        var cov2 = await readCoverage(subject.id, ps);
+        var ready2 = await settleHost(ps, subject.id, "回退抠图运算");
+        if (ready2.aborted) return ready2;
+        var cov2 = await readCoverage(subject.id, ps, subject.name);
+        if (cov2.aborted) return cov2;
         usedFallback = true;
         if (cov2.ok) {
           coverage = cov2.data.coverage;
@@ -351,7 +346,11 @@ window.Ecom = window.Ecom || {};
       //    property will not contain an alpha channel." ⇒ 传 true 永远拿不到 alpha（真机 channels=3）。
       //   所以先读【蒙版像素占比】（这才是「剪掉了多少」的真值，真机 9.37%），读不到再退回像素 alpha
       //   （只有 removeBackground 那种「直接擦像素」的抠法，像素 alpha 才有意义）。
-      var mc0 = await ps.getUserMaskCoverage(subject.id, 30000, subject.name);
+      // 两次核对之间没有写操作，复用同层的有效读数，避免重复传输整张灰度蒙版。
+      var measured = usedFallback ? cov2 : cov;
+      var mc0 = measured && measured.ok && measured.data.hasMask && typeof measured.data.coverage === "number"
+        ? measured : await ps.getUserMaskCoverage(subject.id, 30000, subject.name);
+      if (mc0.aborted) return mc0;
       if (mc0.ok && mc0.data && mc0.data.hasMask && typeof mc0.data.coverage === "number") {
         alphaCov = mc0.data.coverage;
         alphaSource = "mask";
@@ -376,7 +375,8 @@ window.Ecom = window.Ecom || {};
       //   现在只认证据：回读一次蒙版状态，读得到才算「已应用」，读不到就如实说「待确认」。
       var maskVerified = false;
       var verifyNote = "";
-      var ver = await readCoverage(subject.id, ps, subject.name);
+      var ver = mc0.ok && mc0.data && mc0.data.hasMask ? mc0 : await readCoverage(subject.id, ps, subject.name);
+      if (ver.aborted) return ver;
       // ★ 第 7 轮补充（用户截屏 m03177：手点「移除背景」后该图层确实生成了蒙版缩览图 → 蒙版是有的，
       //   是我们读不到）：忙期整层 get 会被拒（文案可能是「非法参数」，见 ps.js BUSY_RE 真机取证），
       //   所以「读不到」不能直接当成「没有蒙版」显示给用户。这里只在【读数失败】时再等一次宿主空闲回读；
@@ -450,7 +450,7 @@ window.Ecom = window.Ecom || {};
       // 这里用覆盖率读数代替纯状态判定：它自带「直接读蒙版像素」兜底，且只等 REFINE_BUSY_BUDGET_MS，
       // 不会为一条判定把面板卡住 21s；真没有蒙版时仍如实报错（判不出来则放行，下一步自己会报错）。
       var cov = await ps.getUserMaskCoverage(subject.id, REFINE_BUSY_BUDGET_MS, subject.name);
-      if (!cov.ok) return { ok: false, error: cov.error };
+      if (!cov.ok) return cov;
       // ★ 真机定案：抠图链的 rasterizeLayer 换过图层 id 后，单独点「边缘净化」时传入的 id 可能已失效；
       //   getUserMaskCoverage 会按名字把 id 自愈（Report 「按名字…重解析为 id=N」）并把新 id 带回来。
       //   下面这条 set 必须用新 id，否则读得到蒙版、写羽化却打在空气上（报 Unknown layer）。

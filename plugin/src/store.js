@@ -77,7 +77,7 @@ window.Ecom = window.Ecom || {};
       marginPercent: 5,
       // v3 新增：是否把主体摆到画布正中央（传给 compose.normalize 的 center）
       compose: { center: true },
-      // v6 新增：抠图后是否自动应用图层蒙版（关掉＝只算选区，蒙版由用户在图层面板手动添加）
+      // 关闭仅跳过一键流程的烘焙步骤，抠图时照常建立启用的图层蒙版。
       cutout: { autoMask: true },
       // v7 新增：面板「旋转图层」按钮的输入角度（度）。只是把这个数字记下来供下次打开面板时回填；
       //   手动旋转是一次性动作，不参与一键流程，也不改 state.moduleEnabled.straighten（用户 2026-10-16 决定）。
@@ -141,7 +141,12 @@ window.Ecom = window.Ecom || {};
       if (a.order !== undefined && Object.prototype.toString.call(a.order) !== "[object Array]") return "adjust.order 不是数组";
       if (a.items !== undefined && (!a.items || typeof a.items !== "object")) return "adjust.items 不是对象";
     }
-    var known = ["colors", "sizes", "baseSizeId", "marginPercent", "compose", "cutout", "edge", "shadow", "adjust", "moduleEnabled", "export", "selectedColorId", "customHex"];
+    if (raw.straighten !== undefined) {
+      var st = raw.straighten;
+      if (!st || typeof st !== "object" || Array.isArray(st)) return "straighten 不是对象";
+      if (st.manualAngleDeg !== undefined && !isNum(st.manualAngleDeg)) return "旋转角度必须是有限数字";
+    }
+    var known = ["colors", "sizes", "baseSizeId", "marginPercent", "compose", "cutout", "straighten", "edge", "shadow", "adjust", "moduleEnabled", "export", "selectedColorId", "customHex"];
     var found = false;
     for (i = 0; i < known.length; i++) {
       if (raw[known[i]] !== undefined) { found = true; break; }
@@ -211,7 +216,7 @@ window.Ecom = window.Ecom || {};
     if (raw.cutout && typeof raw.cutout === "object") {
       out.cutout.autoMask = boolOf(raw.cutout.autoMask, out.cutout.autoMask);
     }
-    // v7：手动「旋转图层」的角度（面板输入框）。范围 ±45°（再大就不是「微调」了，请用 PS 的自由变换）。
+    // 手动整层旋转不受自动摆正的角度阈值限制。
     if (raw.straighten && typeof raw.straighten === "object") {
       // ★ 用户 m03711：角度不设上限（想存 90° 就存 90°），只要求是数字
       if (isNum(raw.straighten.manualAngleDeg)) {
@@ -415,6 +420,14 @@ window.Ecom = window.Ecom || {};
       var bad = validatePreset(parsed);
       if (bad) return { ok: false, error: "预设结构不符：" + bad };
       try {
+        // 仅导入旋转参数时不重置用户的尺寸、调色和输出目录。
+        if (parsed.straighten && Object.keys(parsed).every(function (k) { return k === "straighten" || k === "version"; })) {
+          if (!isNum(parsed.straighten.manualAngleDeg)) return { ok: false, error: "未提供旋转角度" };
+          var next = clone(state || defaults());
+          next.straighten = next.straighten || {};
+          next.straighten.manualAngleDeg = parsed.straighten.manualAngleDeg;
+          return { ok: true, state: next };
+        }
         return { ok: true, state: mergePreset(parsed) };
       } catch (e2) {
         return { ok: false, error: "预设应用失败：" + errText(e2) };

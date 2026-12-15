@@ -1,13 +1,16 @@
 # 开发者文档 · 电商图片制作（Photoshop 2026 UXP 插件）
-> **★ 行号会漂移（2026-10-13 版）**：本文所有 `文件:行号` 引用对应 **13 个文件 / 4766 行 / 180183 字节** 的那一版代码。代码一改行号就会漂移 —— **请把函数名当稳定标识，把行号只当线索**；要重新定位，跑 `powershell -ExecutionPolicy Bypass -File verify\anchors.ps1`。
+> **维护基线：v1.1.0 · Git `10d9b07`。** 本次按源码、提交记录和接口契约核对。历轮日志与旧行号用于追溯，定位实现请搜函数名。
+>
+> [九步流程](#flow) · [蒙版与重复抠图](#mask) · [摆正与手动旋转](#straighten) · [停止与换背景](#stop) · [回归清单](#checks)
 
 面向要继续维护 / 排查这个插件的人（可能就是你，几周之后）。它记录**代码怎么组织**、**改哪里**、以及**实测中踩过的坑**——第三部分比前两部分值钱。
 
-- 契约（跨模块冻结的签名与数据结构）在 `docs/INTERFACE.md`，本文不重复，只讲"为什么"和"怎么改"。
-- 决策与验收记录在 `docs/PLAN.md`。
+- 契约（跨模块冻结的签名与数据结构）在 [接口契约](INTERFACE.md)，本文不重复，只讲"为什么"和"怎么改"。
+- 决策与验收记录在[项目计划](PLAN.md)。
 - 描述符取证细节在 `本地取证材料 RESEARCH-descriptors.md`（1419 行，本项目最重要的一份原始资料）。
 - `verify/` 下的离线自检脚本与 `RESEARCH-descriptors / host / install.md` 属**本地取证材料**，未随仓库发布（见 `.gitignore`）；文中引用它们的地方是给本地维护者看的。
-- 同类开源项目能借鉴什么、什么不能抄（GPL / 无许可边界）在 `docs/RESEARCH-plugins.md`；自动摆正 / 透视矫正的方案存档在 `docs/PLAN-straighten.md`（未实现）。
+- [同类插件调研](RESEARCH-plugins.md) · [摆正方案](PLAN-straighten.md) · [探针记录](PROBE-straighten.md)。单物体微调、多物体分别旋转、手动整层旋转和探针已实现；透视偏差参与判定，尚未自动做透视变形。
+
 - 不想看原理，只想跑起来：看 §7「本地开发循环」。
 
 > **本文所有行号都是 UTF-8 解码后实测的**（`[System.IO.File]::ReadAllLines($fp,[Text.Encoding]::UTF8)`）。别用不带编码参数的 `Get-Content` 去核对——它会给你错的数字，理由见 §0 的陷阱提示。
@@ -27,10 +30,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$root\install.ps1" -Uninsta
 # 语法检查（改完 JS 先跑这个，成本极低）
 Get-ChildItem "$root\plugin" -Recurse -Filter *.js | ForEach-Object { node --check $_.FullName; "$($_.Name) => $LASTEXITCODE" }
 
-# 三个模拟回归（不需要 PS，改引擎层后必跑）
-node %TEMP%\ecom-hostsim.js      # 127 项
-node %TEMP%\ecom-v3-probe2.js    # 27 项
-node %TEMP%\ecom-v6-check.js     # 62 项
+# 本地离线回归见 §22；公开仓库不含 verify，可直接运行上面的语法检查。
 
 # 看 UXP 日志（最新一份）
 $log = Get-ChildItem "$env:APPDATA\Adobe\Adobe Photoshop 2026\Logs\UXPLogs_*.log" | Sort-Object LastWriteTime | Select-Object -Last 1
@@ -42,41 +42,29 @@ Select-String -LiteralPath $log.FullName -Pattern 'com\.ecom|Ecom\.|fallback|err
 ```
 
 > **★ PowerShell 陷阱**：读取带中文的文本文件**必须显式加 `-Encoding UTF8`**。PowerShell 默认编码不是 UTF-8，`Get-Content`/`Select-String` 会把 UTF-8 当 ANSI 解码 —— 中文变乱码，而且**行号会错**（GBK 解码会把某些字节和紧跟的换行吞成一个字符，于是少算行）。
-> 我在写这份文档时就踩了：同一个 `ps.js`，不带编码参数数出 **684** 行，带编码参数是 **699** 行，真值是后者（写这份文档时 ps.js 是 699 行；当前已是 1016 行，行号随时间漂移）。行号算错会连带把文档里所有行引用写歪。
+> 旧版脚本曾因编码不同把同一份源码统计为 684 行和 699 行。
 
 ---
 
 ## 1. 架构一览
 
-```
-index.html                       ← 唯一的 HTML，只用 <script src> 顺序加载
-├─ src/ps.js       1016 行   ← 唯一 require("photoshop") 的地方（真调用只有 ps.js:31；:2 是注释）
-├─ src/store.js     406 行   ← state 默认值 / 校验 / localStorage 持久化 / 预设导入导出
-├─ src/analyze.js   133 行   ← 读主体像素统计（纯计算，不写文档）
-├─ src/cutout.js    246 行   ← 抠图 + 边缘净化 + 主体边界
-├─ src/backdrop.js  366 行   ← 纯色背景层 + 接地投影层
-├─ src/adjust.js    337 行   ← 8 项调色的自动估值与落地
-├─ src/compose.js   218 行   ← 基准画布 / 留白规范化（构图居中）
-├─ src/export.js    195 行   ← 多尺寸导出
-├─ src/ui.js        925 行   ← 面板 DOM 搭建与渲染（唯一碰 DOM 的模块）
-└─ index.js         510 行   ← 编排层：一键全流程、模块单跑、所有用户动作的回调
-                       ─────
-                       4766 行（全部文件合计，含 styles.css 362 行）
-```
+按 [index.html](../plugin/index.html) 的加载顺序，前 12 个脚本位于 `plugin/src/`，最后由 [index.js](../plugin/index.js) 组装。模块以 IIFE 在 `window.Ecom` 下注册，表中只列维护入口。
 
-**所有模块挂在同一个全局命名空间 `window.Ecom.*` 下**，每个文件是一个 IIFE，末尾把自己的公开面赋值上去：
-
-| 命名空间 | 导出（公开面赋值行） |
-|---|---|
-| `Ecom.ps` | `require, setLogSink, log, probe, modal, run, runRaw, activeDoc, hexToRGB, rgbToHex, pickColor, snapshot, restore, getSubjectPixels` + 另外 13 个：`logFilePath, setFileLogEnabled, readBatchPlay, firstErrorItem, describeErrorItem, activeLayer, layerBounds, hasUserMask, getUserMaskCoverage, findSubjectLayer, createFolder, fileSize, safeJson`（`ps.js:986`，导出对象共 27 个键） |
-| `Ecom.store` | `defaults, load, save, newId, addSizePreset, removeSizePreset, setColor, removeColor, exportPresets, importPresets, STORAGE_KEY`（`store.js:405`，对象字面量起于 `:249`） |
-| `Ecom.analyze` | `subject, clamp`（`analyze.js:129`） |
-| `Ecom.cutout` | `remove, refine, subjectBounds, SELECTION`（`cutout.js:240`） |
-| `Ecom.backdrop` | `setSolid, addShadow, BG_NAME, SHADOW_NAME`（`backdrop.js:360`） |
-| `Ecom.adjust` | `computeAuto, apply, RANGES, ORDER`（`adjust.js:331`） |
-| `Ecom.compose` | `normalize`（`compose.js:215`） |
-| `Ecom.export` | `run`（`export.js:192`） |
-| `Ecom.ui` | `mount, refresh, setBusy, setLog, setAnalysis, getPresetText, setPresetText`（`ui.js:924`） |
+| 文件 | 命名空间 | 维护入口 |
+|---|---|---|
+| `ps.js` | `ps` | 宿主访问、选区与历史、重试和中止、图层读写、像素与文件 |
+| `store.js` | `store` | `defaults`、`validatePreset`、`mergePreset` 与本地存储 |
+| `analyze.js` | `analyze` | `subject` 计算调色统计 |
+| `cutout.js` | `cutout` | `remove`、`refine`、`applyMask`、`subjectBounds` |
+| `backdrop.js` | `backdrop` | `setSolid` 替换背景；`addShadow` 给主体加图层样式 |
+| `adjust.js` | `adjust` | `computeAuto` 估值，`apply` 应用调整项 |
+| `compose.js` | `compose` | `normalize` 规范画布、留白与位置 |
+| `export.js` | `export` | `run` 按尺寸导出副本 |
+| `straighten.js` | `straighten` | 纯计算：掩膜、连通域、倾角与逐物体计划 |
+| `straighten-probe.js` | `straightenProbe` | `run` 分析用户文档，另在临时文档验证宿主能力 |
+| `straighten-apply.js` | `straightenApply` | `run` 自动摆正；`rotateManual` 手动整层旋转 |
+| `ui.js` | `ui` | `mount`、渲染、输入与按钮事件 |
+| `index.js` | 编排层 | `boot`、`FLOW`、主体缓存与回调；`Ecom.orchestrator` 只暴露测试入口 |
 
 ### 为什么不用 ESM / CommonJS
 
@@ -90,56 +78,34 @@ function require3(name, fn) { /* index.js:51 —— 缺模块时返回 {ok:false
 
 ### 为什么一切 PS 操作收敛到 `ps.js`
 
-`require("photoshop")` 只出现一次（`ps.js:31`，被缓存在 `ps.js:29 mods()`）。好处是 batchPlay 的三件脏活只写一遍：**错误信封化、历史状态挂起、选区保护**。没有第二条路径能让某个模块绕过它们。
+`require("photoshop")` 只出现一次（`ps.js` 的 `mods()` 内缓存）。好处是 batchPlay 的三件脏活只写一遍：**错误信封化、历史状态挂起、选区保护**。常规写操作走 `ps.run`；`runRaw` 不挂历史也不保护选区。
 
 ---
 
+<a id="flow"></a>
 ## 2. 加载与运行链路
 
-```
-UXP 载入 index.html
-  → 按顺序执行 10 个 <script>（每个是 IIFE，只登记 window.Ecom.*，不做事）
-  → index.js 末尾（:505）：document.readyState === "loading" ? 监听 DOMContentLoaded : 立即 boot
-  → boot()（index.js:482）
-       state = Ecom.store.load()                            读 localStorage，非法则回落默认值
-       api   = Ecom.ui.mount({ state, on: {…12 个回调…} })   ← index.js:484；内里 createInstance（ui.js:66）
-       log("面板已就绪（状态版本 v…）")
-```
+DOM 就绪后 `boot()` 依次调用 `store.load()`、`ui.mount({state, on})` 和 `initLogPath()`。UI 通过 `ps.setLogSink` 接收消息，引擎不依赖面板。日志里的「状态版本」是 `state.version`，发布版本看 `manifest.json`。
 
-`ui.mount` 在内部（`ui.js:901`）把 `setLog` 注册成 `ps` 的日志出口：
+### 一键全流程：九步、八个模块键
 
-```js
-window.Ecom.ps.setLogSink(function (level, text) { setLog({ time: nowTime(), level, text }); });
-```
+`onRunAll()` 用 `busy` 防重入，重置中止标志和主体缓存，记录图层清单，先等宿主空闲（30 秒预算，超时告警后继续）。即使关闭自动导出，**仍要勾选至少一个尺寸**，否则在快照前退出。快照失败会清空回退令牌并告警，不阻止处理。
 
-**这是单向的**：`ps.js` 只认一个 sink（`ps.js:56`，无 sink 时静默丢弃），`ui.js` 是它的消费者。所以引擎模块可以在没有 UI 的环境里跑测试（engine-builder 就是这么做的，见 §8）。
-
-### 一键全流程
-
-`FLOW`（`index.js:260`）就是顺序，7 步：
-
-| 步 | key | 调用 | 依赖的 state |
+| 顺序 | 模块键 | 执行入口 | 维护要点 |
 |---|---|---|---|
-| 1 | `cutout` | `Ecom.cutout.remove({contract, feather})`（`index.js:173`） | `edge.contract` `edge.feather` |
-| 2 | `refine` | `Ecom.cutout.refine({feather})`（`:181`） | `edge.feather` |
-| 3 | `backdrop` | `Ecom.backdrop.setSolid({hex, name})`（`:189`） | `selectedColorId` / `customHex` |
-| 4 | `shadow` | `Ecom.backdrop.addShadow({opacity, blur, offsetY, color, subjectLayerId})`（`:199`） | `shadow.*` |
-| 5 | `adjust` | 先 `Ecom.analyze.subject()`（`:212`）拿统计，再 `Ecom.adjust.apply({items, analysis})`（`:226`） | `adjust.items` |
-| 6 | `compose` | `Ecom.compose.normalize({baseSize, marginPercent, excludeLayerNames:["背景","阴影"]})`（`:234-241`） | `baseSizeId` `marginPercent` |
-| 7 | `export` | `Ecom.export.run({sizes, quality, format, outputDir})`（`:251`） | `sizes` `export.*` |
+| 1 抠图 | `cutout` | `stepCutout → cutout.remove` | 传主体标识与边缘参数；栅格化换层时更新 `runSubject` |
+| 2 边缘净化 | `refine` | `stepRefine → cutout.refine` | 羽化需要蒙版，必须早于烘焙 |
+| 3 应用蒙版 | `cutout` | `stepApplyMask → cutout.applyMask` | 与第 1 步共用键，另受 `cutout.autoMask` 控制 |
+| 4 自动摆正 | `straighten` | `stepStraighten → straightenApply.run` | 默认关；先转主体，再计算背景、投影与构图 |
+| 5 背景 | `backdrop` | `stepBackdrop → backdrop.setSolid` | 传 `effectiveHex()`，先清理旧纯色层 |
+| 6 接地投影 | `shadow` | `stepShadow → backdrop.addShadow` | 默认关；避免把新激活的填充层当主体 |
+| 7 调色 | `adjust` | `stepAdjust → analyze.subject → adjust.apply` | 按主体 id 采样并剪贴，透明像素不计入统计；统计失败且有启用的自动项时停止；全手动时记录错误后继续 |
+| 8 尺寸构图 | `compose` | `stepCompose → compose.normalize` | 传基准边长、留白和居中设置；按名字只排除「阴影」，避免误伤名为「背景」的像素层 |
+| 9 导出 | `export` | `stepExport → export.run` | 传尺寸、格式、质量、目录与覆盖选项；成功后记录 `export.lastDir` |
 
-编排语义全在 `onRunAll`（`index.js:291-329`）：
-
-1. 重入保护：`if (busy) return`（`:292`）。
-2. 没有勾选任何尺寸 → 记 error 并返回，不继续（`:297-300`）。
-3. 打历史快照，token 存内存（`:301-304`）。**快照失败不阻断**——只 warn 并让本次「回退」不可用（`:305-308`）。
-4. 逐步执行；`state.moduleEnabled[step.key]` 为 false 的步骤**跳过并记日志**（`:311-314`）。
-5. 任一步 `ok:false` → 记 error、**立刻 return，不执行后续步骤**（`:318-322`）。
-6. `finally` 里一定复位 `busy` 与 UI 状态（`:325-328`）。
-
-`onRunModule(key)`（`:331`）走同一个 `FLOW[i].run`，所以"单跑某模块"和"全流程里的那一步"**永远是同一段代码**，不存在两套实现漂移。
-
-**关键顺序约束**：`adjust` 在 `compose` 之前（`docs/INTERFACE.md` §15 变更 #7）。因为调色会引入智能对象/智能滤镜，先缩放画布会牵动它们的参数。
+- **跳过与失败**：按 `state.moduleEnabled[step.key]` 跳过关闭的步骤。步骤最终返回 `ok:false` 时终止；第 3、4 步会把底层调用失败转为告警和 `applied:false`，但模块缺失等提前返回仍可能终止。正常跑完调用 `verifyMaskAtEnd()`，退出时由 `finally` 解除忙态。
+- **模块单跑**：`onRunModule(key)` 只执行 `flowEntry(key)` 找到的**第一个**匹配项，不检查该模块的一键开关，不新建快照。「执行抠图」只跑第 1 步，不顺带跑第 2、3 步。手动旋转和探针是独立回调。
+- **回退范围**：`onRestore()` 依赖一键执行前记录的历史令牌。单跑后旧令牌不等于单跑前的状态；撤销手动操作优先用 Photoshop 历史记录或 Ctrl+Z。回退不会撤销已写入磁盘的文件。
 
 ---
 
@@ -147,16 +113,16 @@ window.Ecom.ps.setLogSink(function (level, text) { setLog({ time: nowTime(), lev
 
 ### `ps.js`
 
-| 函数 | 行 | 要点 |
+| 函数 | 旧版行号 | 要点 |
 |---|---|---|
 | `enterModal(label, fn)` | 285 | **一切 modal 的规范入口**。内部维护 `modalDepth`；已在 modal 内时直接调用 `fn`，不嵌套 |
 | `imagingCall(label, fn)` | 297 | **`imaging.*` 调用的唯一入口**。`modalDepth>0` 直接调，否则自动包一层 modal —— 真机不包必被拒（§6.3） |
 | `run(descriptors, opts)` | 366 | `opts = {history:"suspend"\|"normal", preserveSelection:true, label}`。**首尾自动包 `saveDocumentSelection` / `restoreDocumentSelection`**（Adobe 自家 `app.js:26888` 惯例，不加会丢用户选区）。**忙类拒绝时等宿主空闲后整条链重跑**：`RUN_BUSY_RETRIES=8`（`:365`）、`RUN_BUSY_BUDGET_MS=300000`（`:359`）；重跑前再用 `busyGap` 补一段**递增退避**（真机 10:59:32：两次重跑挤在同一秒 = 没等，因为探针只 `get`、写命令仍被拒）。`busySafeToRetry`（`:347`）在「错误之前已有真实步骤落地」时拒绝重跑（否则调整层会叠两层） |
-| `runOnce(descriptors, opts)` | 390 | `run` 的单次执行体（不含重跑）。要「绝不重跑」就用它 |
+| `runOnce(descriptors, opts)` | 390 | `ps.js` 内部的单次执行体；跨模块如需禁用重试，传 `ps.run(descriptors, {busyRetries:0})` |
 | `fileEntryForPath(path)` | 1566 | 原生路径 → UXP File entry：`resolveEntryByNativePath(父目录)` → `entry.createFile(名,{overwrite:true})`，失败再 `getEntry`。**写盘的唯一入口**（见 §6.5 的 `invalid file token used`） |
-| `saveDocToFile(docId, path, format, quality)` | 1588 | **另存三级降级**：① DOM `doc.saveAs.jpg(entry,{quality},true)` / `saveAs.png(entry,{compression:6,method:"quick"},true)`（包在 `modal` 里）② batchPlay `in: await fs.createSessionToken(entry)` ③ 旧的路径字面量。每级都写 `另存生效形式 = …`（真机 11:27 确认 ① 可用） |
+| `saveDocToFile(docId, path, format, quality, overwrite)` | 1588 | **另存三级降级**：① DOM `doc.saveAs.jpg(entry,{quality},true)` / `saveAs.png(entry,{compression:6,method:"quick"},true)`（包在 `modal` 里）② batchPlay `in: await fs.createSessionToken(entry)` ③ 旧的路径字面量。每级都写 `另存生效形式 = …`（真机 11:27 确认 ① 可用） |
 | `listDir(dir)` | 1650 | 列目录文件名（`entry.getEntries()`，上限 3000）。导出命名顺延靠它 |
-| `subjectAlphaCoverage(layerId, budgetMs, nameHint)` | 1672 | **抠图结果的主判据**：`getSubjectPixels({applyAlpha:true, layerId})` → 统计 `rgba[i*4+3] > 8` 的占比（`channels<4` 直接报「像素不含 alpha 通道」）。返回 `{coverage, sampled, components}`；id 报 `Unknown layer` 时按名字自愈重试（`withLayerIdSelfHeal`） |
+| `subjectAlphaCoverage(layerId, budgetMs, nameHint)` | 1672 | 蒙版不可读时的补充判据（§15）：`getSubjectPixels({applyAlpha:false, layerId})` → 统计 `rgba[i*4+3] > 8` 的占比（`channels<4` 直接报「像素不含 alpha 通道」）。返回 `{coverage, sampled, components}`；id 报 `Unknown layer` 时按名字自愈重试（`withLayerIdSelfHeal`） |
 | `isUnknownLayer` / `layerIdByName` / `layerExistsById` / `selfHealLayerId` / `withLayerIdSelfHeal` | 792–860 / 1759 | **图层 id 自愈**四件套（用户 m03578）：`rasterizeLayer` 会换 id（真机 13:47:16 id=1 → 13:47:55 实际 id=2），所有按 id 的蒙版/像素读取都要带 `nameHint` |
 | `runRaw(descriptors)` | 327 | 不挂历史、不包选区。只在你明确不需要撤销点时用 |
 | `readBatchPlay(descriptors)` | 303 | 只读。部分宿主版本要求只读也进 modal，直接调失败会自动用 modal 重试一次 |
@@ -181,37 +147,25 @@ window.Ecom.ps.setLogSink(function (level, text) { setLog({ time: nowTime(), lev
 
   `["saturation","brightness","temperature","contrast","whiteBalance","exposure","sharpness","noise"]`
 
-- `load()`（`store.js:254`）是**宽容**的：逐字段类型校验，非法值回落默认值，绝不因为旧版本残留的状态而崩。新增字段必须同时在 `defaults()`（`:58`）和 `known` 白名单（`:139`）里出现，否则刷新一次就丢。
+- `load()`（`store.js:254`）是**宽容**的：逐字段类型校验，非法值回落默认值，绝不因为旧版本残留的状态而崩。新增字段要同步检查 `defaults()`、`validatePreset()` 和 `mergePreset()`，见 §20。
 - 旧状态里缺失的调色项会被补齐进 `order`（`:223-231`）。
 - localStorage 不可用时降级为内存状态并 warn 一次（`:257-262`），不抛错。
 - `addSizePreset`（`:309`）会重算 id；`removeSizePreset`（`:325`）若删掉的是 `baseSizeId`，会把它清成 `null`（`:336`）让 `index.js:70 baseSizeOf` 回落到"取最大的"。
-- 预设导入导出：`exportPresets`（`:377`）/ `importPresets`（`:385`），都过 `validatePreset`（`:103`）+ `mergePreset`（`:180`）。
+- `exportPresets` 直接序列化状态；`importPresets` 解析 JSON 后先 `validatePreset`，再 `mergePreset`。
 
-### `cutout.js`
+<a id="mask"></a>
+### `cutout.js`：启用蒙版与烘焙是两件事
 
-主路径是**逐字照抄 Adobe 官方** `com.adobe.unifiedpanel\js\524.js` 偏移 1524042 的链（`cutout.js:3` 注释、`:30 buildCutoutChain`）：
+`remove()` 的主路是 `buildCutoutChain`：选主体层 → 栅格化 → `autoCutout` → 按需收缩和羽化**选区** → `make(revealSelection)` 建立启用的图层蒙版 → `deselect` 并补发 `set selection = none`。最后一项用于处理宿主返回成功却仍保留选区的情况。后续 `refine()` 改的是 `userMaskFeather`，并非再次收缩。
 
-```
-:23 select(layer) → rasterizeLayer → autoCutout → [contract] → [feather]
-  → :80 make(通道 mask, using revealSelection) → :65 deselect(取消选区)
-  → 【仅当面板关掉「自动应用蒙版」】:80 set(userMaskEnabled:false) 把刚建好的蒙版停用
-```
+| 场景 | 代码实际行为 |
+|---|---|
+| 重复抠图 | 用 `hasUserMask(id, 8000, name)` 检查。确认已有蒙版就先删旧蒙版，**不是应用它**；删除失败直接返回，不再重跑整条抠图链。预检读取失败则告警，按无蒙版继续。手修过的蒙版应先备份。 |
+| 主链被拒或蒙版近空 | 主链被拒才尝试 `removeBackground`，此路径可能直接擦除像素。仍失败或实测覆盖率低于 0.001 时，再尝试 `sampleAllLayers:true`。`coverage:null` 是未知，不是空。主路优先读蒙版像素，见 §15.2。 |
+| 一键，`cutout.autoMask=false` | 不停用刚建好的蒙版；第 3 步返回 `reason:"disabled-by-setting"`。旧版停用蒙版会导致原图重新显现、羽化被拒并触发长时间重试。注意多物体摆正的例外，见 §20。 |
+| 一键，`cutout.autoMask=true`（默认） | 第 3 步尝试把蒙版烘焙到像素，已确认无蒙版则返回 `reason:"no-mask"`。烘焙后缩览图消失，原蒙版不再可编辑。 |
 
-三条硬事实：
-- **链只有这一种形状**（v7 起）。面板复选框「抠图后自动应用蒙版」**不改变这条链**，只决定末尾要不要把刚建好的蒙版**停用**。
-- **`removeBackground` 不是可调用事件**（手册 A1：13 处命中全是通知事件名 / talent id / CDN URL）。功能等价，但实现路径不是那颗按钮。
-- **PS 没有蒙版「收缩」属性**，只有 `userMaskFeather` / `userMaskDensity`。所以「边缘净化」的收缩作用在**选区**上，时机在建蒙版之前；`refine()`（`:251`）只做羽化。
-
-`setMaskEnabled(ps, layerId, enabled)`（`:91`）是改蒙版启用状态的唯一入口：先试整层
-`{_obj:"set",_target:[{_ref:"layer",_id}],to:{_obj:"layer",userMaskEnabled:false}}`，被拒再试「目标 = mask 通道」的回退形式（`setMaskEnabledChain`，`:80` 的第 3 参）。**只写布尔，绝不 `delete`**（§6.5）。
-
-`remove()`（`:115`）的实际次序：抠图 → 收缩 → 羽化 → 建蒙版 →（可选）停用 → 读回占比复核。v7 **删掉了「只算选区」的分支**：抠图永远建蒙版。停用时额外写一条 warn —— 蒙版停用期间图层整层不透明，后续背景/投影/居中/调色统计会按**整张画布**算，而不是按抠出的主体算。
-
-空蒙版检测：读出蒙版非零占比，太低就回退 `sampleAllLayers:true`（**回退链同样要带第 5 参**，漏过一次被 hostsim 抓住），两次都近空则报「PS 未找到主体」。这条来自手册 A1 的失败模式——`autoCutout` 找不到主体时**不报错**，只产出空选区。
-
-**第 8 / 9 轮补充**：
-- 抠图结果的**主判据**换成主体图层自身的像素 alpha：`ps.subjectAlphaCoverage(subject.id, 30000)`（`cutout.js:279`）在 `settleHost` 之后量「alpha>8 的占比」，日志写 `[抠图核对] 图层「X」像素 alpha 非零占比=…%`，>0.995 时 warn「整层仍不透明」；`data.alphaCoverage / alphaError` 一并返回。**真机 11:27 已能读到该像素签名**（`getLayerMask` 的 `imageData` + `getData()`）。
-- 等待预算按用户 m03252「不用等那么久了，明明都生成完了，还是读不到」砍短：`settleHost` 抠图后 **30s**（`:174`，原 300s）、`MASK_REREAD_IDLE_MS` 回读兜底 **8s**（`:118`，原 90s）、`REFINE_BUSY_BUDGET_MS` **12s**（`:111`，原 20s）。等不到不再死等，交给 `ps.run` 的退避重跑去收尾。
+**区分三个返回字段**：`remove` 的 `data.maskApplied` 表示是否确认蒙版启用（`true` 或 `null`）；`bakeBySetting` 只是设置意图；第 3 步的 `data.applied` 才表示该步烘焙结果。`refine()` 对原本已停用的蒙版可临时启用后恢复，这不是复选框的实现。
 
 **第 10 / 11 轮补充**：
 - **抠图链跑完立刻重解析主体层 id**（`cutout.js remove()` 两跳之后）：`layerExistsById(subject.id)` 为 false 才用 `findSubjectLayer` 换 id 并写 warn「抠图后图层 id 变了（rasterizeLayer 会重建图层）：主体 id X（「背景」）→ id Y（「图层 0」）」。**旧 id 还在就绝不换** —— 换错会破坏「抠图/边缘净化/投影/构图同一图层」这条不变式（§12 第 3 组）。
@@ -244,7 +198,7 @@ if (longSide > baseSize) { …resizeDoc（compose.js:42）等比缩到 baseSize 
 
 ### `backdrop.js`
 
-- `setSolid(opts)`（`:86`）建 `solidColorLayer` 填充层，再 `move` 到 `ordinal:back`（`:127`）。被它隐起来的图层记进 `hiddenIds`，由 `index.js` 负责恢复。
+- `setSolid({hex})` 清除匹配的旧纯色「背景」层，建立新填充层并置底。返回 `deletedIds`，没有隐藏后再恢复的步骤。精确筛选条件与部分失败见 §21。
 - `addShadow(opts)`（`:177`）把 `layerEffects.dropShadow` 加在**主体层自己**身上（真机验证生效，且**跟随图层蒙版轮廓**）。
 - ⚠️ **投影会撑大 `bounds`**：所以「居中」必须量 `boundsNoEffects`，否则会按「主体+投影」的外框把主体推偏（§6.5）。量外框的统一入口是 `ps.layerBounds`，别在 `backdrop.js` / `compose.js` 里自己发 `get` 描述符。
 
@@ -253,14 +207,14 @@ if (longSide > baseSize) { …resizeDoc（compose.js:42）等比缩到 baseSize 
 `run(opts)`（`:123`）对每个尺寸：`duplicate` → `flattenImage` → `imageSize(size.w, size.h)` → `ps.saveDocToFile` → `close(saving:"no")`。
 **命名与落盘（用户 m02731 / m03252 口径）**：目录 = 「输出目录」设置，未设置就用**原图同目录**（`:132`，**不再拼 `\output` 子目录**）；文件名 `nextName()`（`:155`）→ `<原名>-ps-<n>.<ext>`（`:180`，**不带尺寸后缀**），n 从 1 起、撞上目录里已存在的名字就顺延（清单来自 `ps.listDir`，`:144`）；勾「覆盖原文件」时**第一个尺寸**直接写 `<原名>.<ext>`（真的覆盖原图，`:131`），其余尺寸仍按 `-ps-N` 顺延。
 另存走 `ps.saveDocToFile`（`:85`，三级降级 + 每级落日志），旧的 `saveOptions` 已删；`exportOne`（`:47`）是单尺寸实现。
-防御：发现副本 id 与原文档 id 相等时**主动中止**（否则会关掉用户的文档）。
+副本只认复制前后文档列表中唯一新增的 id，禁止回退到同名或当前活动文档。未勾覆盖时必须成功新建文件；即使勾选也只有首个尺寸可覆盖。DOM 另存先检查 `modal` 返回的 `ok`，失败才尝试令牌等后备写法。
 
 ### `ui.js`
 
 - 唯一碰 DOM 的模块。`createInstance(opts)`（`:66`）用 `el(tag, cls, text)`（`:22`）手搓 DOM，无框架。
 - `setLog`（`:135`）是日志区的唯一入口；`refreshAll`（`:784`）负责整面板重绘。
 - `mount` 是单例：重复 mount 会替换 `current`。
-- 所有用户动作通过 `opts.on.*` 回传 `index.js`（`index.js:482` 起注册的 12 个回调），UI 本身**不含业务逻辑**。
+- 所有用户动作通过 `opts.on.*` 回传 `index.js`（见 `boot()`），UI 本身**不含业务逻辑**。
 
 ### `analyze.js`
 
@@ -286,16 +240,16 @@ if (longSide > baseSize) { …resizeDoc（compose.js:42）等比缩到 baseSize 
 | 2 | `error` **必须含宿主原文** | 排查全靠它。吞掉 `#-25920` 之类的码等于自断手脚 |
 | 3 | 只有 `ps.js` 可以 `require("photoshop")` | 见 §1 |
 | 4 | 不新增 `<script>` 标签打乱顺序；新文件要加在**依赖它的文件之前** | 加载即执行，顺序即依赖 |
-| 5 | 引擎模块（`ps/store/analyze/cutout/backdrop/adjust/compose/export`）**不得依赖 `ui`** | 否则无法脱离面板做测试 |
+| 5 | 引擎模块（`ps/store/analyze/cutout/backdrop/adjust/compose/export/straighten*`）**不得依赖 `ui`** | 否则无法脱离面板做测试 |
 | 6 | 需要新增调色项时，`store.js` 的 `ADJUST_KEYS`（`:8`）与 `adjust.js` 的 `ORDER`（`:19`）必须同时改 | 两处不一致 → 该项被静默忽略 |
-| 7 | 新增 state 字段要同时改 `defaults()` 和 `known` 白名单 | 否则刷新即丢 |
+| 7 | 新增 state 字段要检查默认值、校验入口和合并逻辑（§20） | 避免重载后丢值或拒绝导入 |
 | 8 | **`imaging.*`（`getPixels` / `getLayerMask` / `imageData.getData`）必须走 `ps.imagingCall`** | 不在 modal 作用域内必被拒：`The requested functionality is only allowed from inside a modal scope ... (#1000)`（真机 17:38:49） |
 | 9 | **改蒙版启用状态只 `set`，永不 `delete` 通道** | 建完蒙版后"当前通道"就是那个蒙版，`delete channel targetEnum` 删掉的是蒙版本身（`docs/INTERFACE.md` §11 第 17 条，四组对照实验） |
 | 10 | **不用 `app.runMenuItem`，不弹原生对话框** | 真机实测 `runMenuItem` 之后 PS 对 COM 持续 `RPC_E_SERVERCALL_RETRYLATER`（外部脚本和用户界面一起卡死），只能 AppActivate + ESC 救回来 |
 | 11 | **诊断读取不得阻塞主流程** | 「读蒙版状态」曾被写成硬等 45s（候选 9×5s），真机 71 次重试全失败。诊断类调用一律带预算，超时按「未知」继续 |
-| 12 | **忙类拒绝（`命令"X"当前不可用`）意味着命令根本没执行 → 可以先 `waitHostIdle` 再重跑整条链**；但链里错误之前已有真实步骤落地时**禁止重跑** | 真机 09:55 一键：抠图后的 2.5 分钟里读被拒「获取」、写被拒「设置」，边缘净化的 `set` 就死在这里。重跑安全的前提是「没落地」，见 `ps.busySafeToRetry`（`ps.js:347`） |
-| 13 | **调色层一律剪贴到主体层**（`adjust.js` 的 `layerSet` 带 `clipping:true`，`adjust.js:102`） | 用户要求「调色只应用到选中的主体图上，而不是调全部图层」（m02477）。剪贴的 AM 键名 `clipping` 由 `Clpg` 惯例映射而来，**真机未复验**，失败只在日志里 |
-| 14 | **一次流程只解析一次主体层**，各步复用同一个 id（`index.js resolveRunSubject()`） | 真机同一次一键里抠图日志写「背景」、接地投影却选了「图层 0」(id=3) → 蒙版落在一层、投影/构图落在另一层，用户看到的就是「没有应用蒙版」 |
+| 12 | **「当前不可用」先排除锁、已有蒙版、错误事件名等状态问题。只有确属忙碌且重试安全时才重跑**（§21） | 真机 09:55 一键：抠图后的 2.5 分钟里读被拒「获取」、写被拒「设置」，边缘净化的 `set` 就死在这里。重跑安全的前提是「没落地」，见 `ps.busySafeToRetry`（`ps.js:347`） |
+| 13 | **调色层一律剪贴到主体层** | 在 `adjust.js` 中逐层选中调整层，再发 `groupEvent` 并回读剪贴状态。仅写 `clipping:true` 可能无报错但未生效。 |
+| 14 | **一次流程跟踪同一主体**，栅格化后接管返回的新 id（`index.js resolveRunSubject()`） | 真机同一次一键里抠图日志写「背景」、接地投影却选了「图层 0」(id=3) → 蒙版落在一层、投影/构图落在另一层，用户看到的就是「没有应用蒙版」 |
 
 ---
 
@@ -377,7 +331,7 @@ applyMedianNoise(DOM)          OK
 | `saveAs` JPEG 报 `#1239 指定值大于最大允许值` | quality 合法区间是 **0..12**（实测 12 通过、13 失败） | clamp 到 0..12 |
 | `saveAs(asCopy=true)` 之后立刻读 `doc.path` 抛 `#8103 尚未存储该文档` | 副本尚未落盘 | 保存后等 `save` 结果，别提前读 `path` |
 | 只读 `batchPlay` 报"必须模态" | 部分宿主版本要求只读也进 modal | 用 `ps.readBatchPlay`（`ps.js:300`），它会自动重试 |
-| 批处理把用户选区搞丢 | 没包 `saveDocumentSelection` | 用 `ps.run`（默认 `preserveSelection:true`） |
+| 需要保留手工选区 | 抠图、摆正的清选区命令可能移除原选区 | 操作前先存储选区。通用 `ps.run` 默认包选区保护，但不能据此保证所有宿主动作都能恢复原选区。 |
 | `multiGet` 拿到的 `width._value` 不是像素 | 它是文档分辨率单位下的值 | 乘 `resolution / 72` |
 | `autoCutout` 返回成功但图层看起来没了 | 找不到主体 → 空选区 → "全隐藏"蒙版 | 检测蒙版非零占比（`cutout.js`） |
 | 属性 get（`_property:"userMaskEnabled"` / `"hasUserMask"` / `"historyState.name"`）报 `命令"获取"当前不可用` | PS 2026 上**属性形式的 get 大面积失效**，整对象 get 仍可用（真机 S1 整对象 OK / S2 属性 FAIL） | 取**整层对象**（`{_obj:"get",_target:[{_ref:"layer",_id}]}`）后在返回结构里找键；`snapshot()` 同理 |
@@ -432,9 +386,7 @@ applyMedianNoise(DOM)          OK
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-**更省事的一条命令**（2026-10-16 加，用户授权装机前直接关 PS）：`powershell -NoProfile -ExecutionPolicy Bypass -File .\reinstall.ps1`
-—— 先让 Photoshop 正常退出（20s 超时后强制结束），再跑 `install.ps1`，最后逐文件比对生效副本的 SHA-256 并打印日志基线行数。
-日常循环用它就够了，不必手动关 PS、也不必再核对哈希。
+**仅在工作已保存、允许关闭 Photoshop 时**使用 `pwsh -NoProfile -File .\reinstall.ps1`。脚本请求正常退出，约 20 秒后仍未退出则强制结束进程，再安装并核对 SHA-256。只修改文档时不需要重装。
 
 改完装完，在 PS 里打开面板：**窗口 → 增效工具（Plugins）→ 电商图片制作**。
 面板已经在开的话，**关掉面板再重新打开**才会重新执行 JS —— 没有热重载。
@@ -497,20 +449,16 @@ $logs = Get-ChildItem "$env:APPDATA\Adobe\Adobe Photoshop 2026\Logs\UXPLogs_*.lo
 
 ### 7.4 改完的自检清单
 
-1. `node --check` 全部 JS。
-2. grep 确认没有新增第二处 `require("photoshop")` 真调用：
-   `Select-String -Path plugin\**\*.js -Pattern 'require\("photoshop"\)' -Encoding UTF8`
-   预期命中 2 处：**`ps.js:31`（真调用）和 `ps.js:2`（注释里提到）**。多于 2 处就是有人破了约定。
-3. grep 确认没有 ESM / CJS 本地 import（`^import ` / `^export ` / `require("./`）。
-4. grep 确认引擎模块没有引用 `Ecom.ui`（`src\ui.js` 自己除外）。
-5. 装机 → 起 PS → 打开面板 → 看 `[Ecom.probe]`。
-6. grep 确认没有新增 `runMenuItem` 或「`delete` + `channel targetEnum`」的用法：
-   `Select-String -Path plugin\**\*.js -Pattern 'runMenuItem|delete.{0,120}channel' -Encoding UTF8`
-   预期命中 0 处。
+1. 按 §22 运行语法检查和相关离线回归。新脚本应按依赖顺序注册到 `index.html`。
+2. 检查宿主引用：`require("photoshop")` 只在 `ps.js` 真正调用；检查新增代码没有本地 ESM/CJS 导入、引擎模块没有依赖 `Ecom.ui`。
+3. 人工复核新增的 `delete` 描述符：禁止用删除当前通道的方式取消选区。明确删除旧蒙版与应用蒙版均有合法的 `channel / mask` 用法，不能靠搜索「delete + channel」零命中验收。
+4. 修改插件后，依 §7.1 安装并重启 PS，对照 §22.2 做真机回归。只修改文档时检查引用路径、命令和 `git diff --check`。
 
 ---
 
 ## 8. 测试资产
+
+> 当前可重复执行的回归见 §22。以下临时脚本与旧断言仅供查历史问题。
 
 | 资产 | 内容 |
 |---|---|
@@ -522,13 +470,13 @@ $logs = Get-ChildItem "$env:APPDATA\Adobe\Adobe Photoshop 2026\Logs\UXPLogs_*.lo
 | `%TEMP%\ecom-v3-probe2.js` (16938 B) | 契约探针：抠图链形状、蒙版启用/停用步骤、`bounds` 来源、失败后不再发描述符：**27 项 / 失败 0** |
 | `%TEMP%\ecom-v6-check.js` (16781 B) | v6/v7 定向检查：modal 作用域（不在 modal 内就抛 `#1000`）、`historyState` 的 `ID` 键名、`imageData` 的函数/类形态、抠图链两条分支：**62 项 / 失败 0** |
 
-后三个在临时目录，可能被系统清理。它们都不依赖真实 PS —— 用一个假 `photoshop` 模块喂给引擎层，验证信封、参数传递、错误分支。**改引擎层后值得重跑**，因为它能在 1 秒内发现签名漂移。
+后三个在临时目录，可能被系统清理。它们都不依赖真实 PS —— 用一个假 `photoshop` 模块喂给引擎层，验证信封、参数传递、错误分支。旧断言可能与当前蒙版语义不同。
 
 探针脚本用的是 ExtendScript，**只能证明 ExtendScript 侧的行为**（见 §6.2 的证据边界）。要在 UXP 侧取证，唯一的办法是往 `plugin\` 里加探针代码 + `ps.probe()`，然后看 §7.3 的日志。
 
 ---
 
-## 9. 还没查清的事（3 项埋点 + 3 个语义问题）
+## 9. 早期埋点与后续结论
 
 这 3 个字段名在写代码时没能从任何一手资料里确认，实现全部写成**自适应 + 日志**。真机首跑时日志里会出现对应的 `[Ecom.probe]` 行，用来回填正确答案：
 
@@ -540,9 +488,10 @@ $logs = Get-ChildItem "$env:APPDATA\Adobe\Adobe Photoshop 2026\Logs\UXPLogs_*.lo
 
 **已定案**（原第 2 项）：`imaging.getLayerMask` 返回 `{imageData, sourceBounds}`，且 `imageData` 与 `getPixels` 一样**可能是函数**；`extractPixelBuffer` 已按对象/函数/类三种形态自适应。
 
-仍无确证的语义：
+**已定案**：`imaging.getPixels` 的 `applyAlpha:true` 会按白底合成并丢掉 alpha（§15.1）。读取真实透明度时使用 `false`，并检查实际通道数。
 
-- `imaging.getPixels` 的 `applyAlpha` 是"合成掉 alpha"还是"附加 alpha 通道"（手册 F26）。**当前实现不依赖它** —— 只按「长度整除 + 通道数 3 或 4」验证。
+以下是早期待核实项，不作为当前功能的通过记录：
+
 - **`set userMaskEnabled` 这个写入方向尚未在真机上跑通**（ID 对应已取证：`UsrM | 1433629261 | userMaskEnabled | ✅`）。代码留了两套形式（整层 `set` → mask 通道 `set`），真机日志会给结论。
 - `canvasSize` 的 `relative:false` 在 PS 2026 上的确切语义（手册标为 `[推断]`）。
 
@@ -560,7 +509,7 @@ $logs = Get-ChildItem "$env:APPDATA\Adobe\Adobe Photoshop 2026\Logs\UXPLogs_*.lo
 `store.js:58 defaults()` 的 `sizes` 数组加 `{id, w, h, label, enabled, builtin:true}`。**注意**：基准画布是正方形，加非正方形尺寸会导致主体拉伸（`docs/PLAN.md` §13 第 2 条）。
 
 **加一个导出格式**
-`export.js:33 saveOptions(format, quality, ps)` 加分支 + `exportOne`（`:47`）里的后缀映射。JPEG quality 记得 clamp 到 0..12。
+从 `export.js` 的 `run`（格式归一化、扩展名）、`exportOne` 和 `ps.js` 的 `saveDocToFile` 入手；同步面板选项及预设校验。JPEG quality 保持 0..12。
 
 **改留白 / 构图规则**
 `compose.js:65 normalize`，其中 `:138` 是留白公式。改完**必须更新 `docs/INTERFACE.md`** 里对 `compose` 的描述 —— 这个文件的文字与实现已经漂移过一次（§15.1）。
@@ -572,32 +521,15 @@ $logs = Get-ChildItem "$env:APPDATA\Adobe\Adobe Photoshop 2026\Logs\UXPLogs_*.lo
 
 ## 11. 文件清单
 
-行数 = UTF-8 解码后的真实行数；字节 = 文件长度。
+插件本体由 `manifest.json`、`index.html`、`styles.css` 和 §1 的 13 个脚本组成。维护时以 `git ls-files plugin` 与 `index.html` 的实际引用为准，不再把旧版字节数当验收条件。
 
-行数 = UTF-8 解码后的真实行数；字节 = 文件长度。
-
-| 文件 | 行 | 字节 |
-|---|---|---|
-| `manifest.json` | 30 | 692 |
-| `index.html` | 22 | 635 |
-| `index.js` | 563 | 20294 |
-| `styles.css` | 362 | 4945 |
-| `src\ps.js` | 1406 | 65444 |
-| `src\store.js` | 413 | 17253 |
-| `src\ui.js` | 940 | 36405 |
-| `src\adjust.js` | 337 | 13530 |
-| `src\cutout.js` | 366 | 19820 |
-| `src\backdrop.js` | 280 | 12164 |
-| `src\export.js` | 195 | 8062 |
-| `src\compose.js` | 219 | 10272 |
-| `src\analyze.js` | 142 | 4819 |
-| **合计** | **5275** | **214335** |
-
-`manifest.json` 要点：`manifestVersion:5`、`id:"com.ecom.psimage"`、`main:"index.html"`、`host:{app:"PS", minVersion:"24.0", data:{apiVersion:2}}`、一个 `type:"panel"` 的 entrypoint、`requiredPermissions.localFileSystem:"fullAccess"`、**不声明 `icons`**（见 §7.3）。
+[manifest.json](../plugin/manifest.json)：`manifestVersion:5`、`id:"com.ecom.psimage"`、`version:"1.1.0"`、`main:"index.html"`、`host:{app:"PS", minVersion:"24.0", data:{apiVersion:2}}`，面板入口 `ecomMainPanel`。权限包含 `localFileSystem:"fullAccess"` 和 `launchProcess`；修改权限后完全退出并重启 Photoshop。
 
 ---
 
 ## 12. v6 / v7 真机回归索引
+
+> 本节保留当时的排错路径。现行蒙版启用、烘焙及覆盖率判据见 §3、§15、§16 与 §20.2。
 
 这一轮（v6 → v7）改的都是「不开 PS 就看不出来」的东西，落点分散，索引如下。每条的现象 / 根因 / 证据在 `docs/INTERFACE.md` §11 的表格里（第 17–20 条）。
 
@@ -607,7 +539,7 @@ $logs = Get-ChildItem "$env:APPDATA\Adobe\Adobe Photoshop 2026\Logs\UXPLogs_*.lo
 | 调色报「主体统计失败」 | `ps.js` `imagingCall` + `pixelCandidates` / `extractPixelBuffer` + `getSubjectPixels` 的尺寸验证 |
 | 回退功能（历史快照）从来不可用 | `ps.js` `extractHistoryIdShallow`（认大写 `ID`） |
 | 投影被算成矩形 / 主体被推偏 | `ps.js` `layerBounds` / `domLayerBounds`（**`boundsNoEffects` 优先**）、`cutout.js:291 subjectBounds` |
-| 抠图面板「抠图后自动应用蒙版」 | `ui.js` 复选框 → `store.js` `cutout.autoMask` → `index.js cutoutAutoMask()` → `cutout.js setMaskEnabled` |
+| 抠图面板的蒙版开关 | 现行路径：`cutout.autoMask` → `cutoutAutoMask()` → `stepApplyMask()`；关闭只跳过一键中的烘焙步骤 |
 | 蒙版明明有，面板却显示「覆盖=0%」 | `index.js summarize()`：`maskCoverage===null` 显示「未知」，不再被 `Number(null)||0` 变成 0% |
 | 抠图链丢了「回退到所有图层」 | `cutout.js`：回退链必须带第 5 参 `sampleAllLayers:true`（漏过一次，被 hostsim 抓住） |
 | 抠图后「读不到蒙版」/ 边缘净化卡死 | 链序错：`removeBackground` 排第一跳会锁死描述符通道十几分钟；且整层 get 会谎报无蒙版 | `cutout.js remove()` 主路换回**选区链**、`removeBackground` 降为兜底；`ps.getUserMaskCoverage` 用蒙版像素翻案（用户 m03510 真机日志） |
@@ -797,7 +729,7 @@ $logs = Get-ChildItem "$env:APPDATA\Adobe\Adobe Photoshop 2026\Logs\UXPLogs_*.lo
   每种试完都**重新取整层 get** 确认蒙版消失；两种都没生效则 `ok:false`，error 里带 PS 原文（不谎报烘焙成功）；
   成功时日志写 `应用蒙版生效形式 = delete+apply`。
 - `plugin/src/cutout.js` `applyMask({subjectLayerId, subjectLayerName})`：给编排层调用；图层没有蒙版时返回 `{applied:false, reason:"no-mask"}`，不盲目发命令。
-- `plugin/index.js`：`moduleEnabled.applyMask`（默认 **true**）把「应用蒙版」独立成一步，插在 `FLOW` 的抠图之后；UI 在「抠图」区加第二个勾选框，措辞写明「缩览图消失、之后不能再编辑」。
+- `plugin/index.js`：`stepApplyMask` 在边缘净化之后、自动摆正之前；与抠图共用 `moduleEnabled.cutout`，再看 `state.cutout.autoMask`（默认开启）。没有独立的应用蒙版模块键。
 
 ### 16.2 官方与 harness 取证
 - harness 词表里 layer 组有 `apply_mask`，其实现见 `宿主 Photoshop 实现里的 ops-jsx.js:624`：
@@ -916,3 +848,117 @@ $logs = Get-ChildItem "$env:APPDATA\Adobe\Adobe Photoshop 2026\Logs\UXPLogs_*.lo
 
 - 改 `manifest.json` 的任何权限都必须**完全退出 PS 再重开**才生效（本功能没改 manifest：`fullAccess` 早已声明）。
 - `folder.nativePath` 在 `fullAccess` 下才有本地路径；若为空，`pickFolder` 会直接报错而不是把空路径写进 store（避免导出落到意外位置）。
+
+---
+
+<a id="straighten"></a>
+## 20. 摆正：先分清测量、自动执行和手动旋转
+
+| 要改什么 | 从哪里开始 | 验证依据 |
+|---|---|---|
+| 前景识别、倾角或阈值 | [straighten.js](../plugin/src/straighten.js) 的 `STRAIGHTEN_THRESHOLDS`、`analyzeMask` | 用已知倾角的横版、竖版和多物体掩膜做数学回归 |
+| 宿主是否真的支持变换 | [straighten-probe.js](../plugin/src/straighten-probe.js) 的 `run` | 看[探针记录](PROBE-straighten.md)和本次日志，不能只看命令是否报错 |
+| 转谁、转多少、有没有转对 | [straighten-apply.js](../plugin/src/straighten-apply.js) 的 `detect`、`run`、`runPerObject`、`rotateManual` | 对照 `turnsDeg`、`applied`、`verified`、`reason` 和逐物体读数 |
+| 面板开关与数值保存 | [ui.js](../plugin/src/ui.js) 的 `buildStraighten`、`numBox` 和 [store.js](../plugin/src/store.js) 的 `mergePreset` | 单跑、一键、重新加载、预设导入分别测试 |
+
+**「探针（只读）」只对用户文档只读。** 探针读取主体做分析；宿主写操作在单独的 64×64 临时文档 `dsh-straighten-probe` 上验证。退出时检查临时文档是否已无保存关闭、探针前后打开的文档是否一致。探针能测出透视偏差，不代表生产流程会执行透视矫正。
+
+### 20.1 单物体：以最近轴向为准
+
+`detect` 最长边采样上限 1024，优先用图层蒙版，缺失时尝试像素 alpha 或背景色差。比较前后读数要沿用首测的 `maskMode`：旋转后四角出现透明区，若从背景色差切到 alpha，可能量到图层外框而非商品。图层蒙版未随像素旋转时，另用像素基准复核。
+
+判定用 `tiltDeg`（相对最近水平或垂直方向的偏角），而非主轴角 `thetaDeg`。例如竖盒主轴约 88°，离竖直只有 2°。下面是当前默认值，边界以比较运算符为准：
+
+1. 前景占比小于 1% 时分析失败。四角退化、倾斜绝对值大于 15°、最大边残差大于 3% 或透视偏差大于 0.05 时，判为 `skip`。
+2. 只有倾斜绝对值 **小于 5°**、最大边残差 ≤ 1.5%、透视偏差 ≤ 0.01 同时满足，才判为 `micro`。剩余为 `confirm`，只提示人工确认。恰好 5° 不自动转。`micro` 中低于 0.2° 的也跳过（`already-level`）。
+3. `ensureUnlocked` 失败时单物体自动路径停止旋转；背景层转普通层若换了 id，使用返回的新 id。第一次发 `want = -tiltDeg`，回读绝对倾斜较初始至少减少 0.05° 才算改善。若反而增加至少 0.05°，最多补一次 `-2 * want`，使净角度变成 `-want`。没有可测变化时不要盲目重复变换。
+
+### 20.2 多物体：保留单层，逐个选区旋转
+
+**为什么不转整层**：商品间距会影响并集主轴，两件商品还可能向不同方向倾斜。`run` 先按 `mode === "multi"` 分流，再检查单物体的 `micro` 判定。多物体可能给出整体 `confirm` 却仍有可旋转的单件；`planObjectRotations` 并未逐件套用单物体的 5° 门槛。
+
+- `detectObjects` 去掉面积小于采样画面 0.5% 的碎片，桥接细缝（默认 3 个网格像素）。有整体 `skipReason`（如超过 5 个物体）时不执行。逐件跳过长宽方差比小于 1.2、倾斜绝对值小于 0.2° 或外扩选区碰到邻居包围盒的对象。
+- **烘焙例外**：确有可转对象且首测基准是 `layerMask` 时，`runPerObject` 会单独调用 `ps.applyUserMask`。这是为了防止选区内像素转出旧轮廓后被蒙版裁掉，**不受第 3 步的 `cutout.autoMask` 控制**。烘焙失败返回 `mask-bake-failed`，不再旋转。要保留可编辑蒙版，关闭自动烘焙的同时不要运行逐物体摆正。
+- **坐标必须带取景框**：[ps.js](../plugin/src/ps.js) 的 `getSubjectPixels` 即使没有蒙版，也独立计算 `pixelFrame`。`detect` 将它作为 `pixFrame` 传给 `gridRectToDoc`。以横向为例：`sx = (frame.right - frame.left) / gridW`；左边界为 `frame.left + rect.left * sx`，右边界为 `frame.left + (rect.right + 1) * sx`。网格右、下是包含端点的索引，故要加一。缺框才退回整幅画布。若画面被切开，先对照「像素取景框」「逐物体选区换算」和图层实际偏移，不要先调角度。
+- **验收不只看角度**：按最近中心匹配回读物体。倾斜至少改善 0.05° 或残余 ≤ 0.2°，且中心位移不超过 `max(6, 0.02 × 较长边)`（网格像素）才通过。查 `perObject` 的 `shiftPx` 和 `ok`，而不是把各件旋转角度之和当作整层旋转角。中途变换被拒会停止逐件循环并尝试清选区，不会自动撤销已转的物体。
+
+### 20.3 手动旋转与数字框
+
+`onManualRotate → rotateManual` 每次按输入角度**累加转整层一次**，正数顺时针，不拆物体、不主动烘焙，也不加入一键流程。先测量，尝试解锁并接管新 id，再清选区。手动路径解锁失败只警告，清选区失败则返回 `selection-clear-failed`，绝不带残留选区旋转。
+
+- 回读期望为 `foldDeg(转前倾斜 + 输入角度)`。常规容差 0.25°；转前或转后倾斜绝对值 ≥ 40° 时标记 `angleAmbiguous`，放宽到 1.5°。`readback-failed` 表示无法核实结果，不是变换一定没执行。90° 的整数倍折回后可能与原倾斜相同，应再检查图像朝向。
+- `numBox` 在 Enter 或失焦时提交，Esc 恢复；`snapNum` 转数值、按上下界限制并对齐步长。用 `box.last` 避免回车后失焦重复提交。调色项提交新值时改为 `auto:false`。手动角度默认 1°、面板步长 0.1°、无上下限；引擎拒绝非有限值和绝对值小于 0.01° 的输入。
+- `state.straighten.manualAngleDeg` 保存角度，`moduleEnabled.straighten` 只控制一键摆正。导入 `{"straighten":{"manualAngleDeg":90}}`（可附 `version`）仅覆盖角度，保留其余设置。角度须为有限数字；完整预设按默认值补齐缺项。
+
+---
+
+<a id="stop"></a>
+## 21. 停止、重试与重复操作
+
+### 21.1 「强行停止」是协作式中止
+
+[面板](../plugin/src/ui.js)只在忙态开放停止按钮，按下或点击只触发一次。`ps.abortNow()` 唤醒退避定时器，宿主探测、蒙版读取及批处理重试在检查点返回 `{ok:false, aborted:true}`。一键流程在步骤边界交还事件循环并检查中止；可选步骤不得将中止吞作普通警告。`finally` 恢复面板，下一次操作通过忙态检查后才 `resetAbort()`。
+
+**排查“点了还在跑”**：以日志中“已请求停止”为准。Photoshop 正在执行模态命令时，按钮事件可能尚未送达；命令返回后若仍无记录，再点一次。已提交的命令和已写出的文件不会自动撤销。确认属于本轮的临时副本仍执行关闭清理。
+
+### 21.2 同一句「当前不可用」的排查顺序
+
+1. **先查目标状态**。清理已有蒙版和近空蒙版时，`deleteMaskChain(subject.id)` 在同一批次先按 id 选主体，再删除 `channel / mask`，不带 `apply:true`。检测到预检返回了其他图层 id，或删除失败，直接停止重抠。确认有效的同层蒙版读数在本次核对中复用，不重复传输灰度图。
+2. **再查层与命令**。确认层 id 仍存在、锁定状态允许写入（§18）、事件名有效（§17）。`busySafeToRetry` 检查错误前是否已有真实操作返回；它不能证明蒙版、图层和选区满足下一条命令的前提。
+3. **最后看重试预算**。`ps.run` 默认最多重试 8 次，默认等待预算 300000 ms，可由调用点覆盖。清除已有蒙版用 3 次、20000 ms；主抠图链用 10 次、120000 ms。预算是等待参数，不是整条流程的总耗时上限。
+
+### 21.3 换背景：删除旧纯色层，不再隐藏
+
+[backdrop.js](../plugin/src/backdrop.js) 的 `setSolid` 在新建前递归查找**名称恰为「背景」、类型为 `solidColor` 或 `solid`** 的非组图层，包括隐藏层和组内图层。名为「背景」的普通像素层不匹配；反过来，用户自己创建的同名纯色层也会匹配，代码没有额外的来源标记。
+
+`deleteLayers` 先确认旧 id 存在，按 id 删除并回读；若失败或图层仍存在，再选中该层并按 `targetEnum` 删除、复查。`deletedIds` 只收录确认删除的 id。部分未删会告警并继续新建、置底，因此要同时看日志和图层面板。旧层删除与新建不是原子操作，后者失败时不要假定旧背景还在。
+
+---
+
+<a id="checks"></a>
+## 22. v1.1.0 回归清单
+
+### 22.1 离线检查
+
+在仓库根目录用 PowerShell 运行，先用 `node --version` 确认 Node.js 已加入当前终端的 PATH。第一段适用于公开仓库；第二段依赖本地 `verify/`，没有脚本时明确报缺，不要算作通过。
+
+本次基线（`10d9b07`，Node.js v24.21.0）：13 个 JS 文件语法检查通过。摆正数学 28 个用例、143 条断言；多物体 8 项；旋转应用 168 项；边缘净化 30 项；蒙版开关 19 项。五组均为 0 失败。 修订后新增 `stability-check.js` 23 个用例，覆盖停止、蒙版、预设、调色、导出与重入；六组检查均通过。取景框对照另用 `node verify/mask-frame-check.js verify/out/groundtruth-mask.raw 1844 4096 624 1024 188 882 1600 3198`，等比取景两物体分别为 0.67°、2.04°。
+
+```powershell
+Get-ChildItem .\plugin -Recurse -Filter *.js | ForEach-Object {
+    node --check $_.FullName
+    if ($LASTEXITCODE -ne 0) { throw "语法检查失败：$($_.FullName)" }
+}
+```
+
+```powershell
+$checks = 'straighten-math', 'straighten-multi', 'straighten-apply', 'cutout-refine', 'cutout-automask', 'stability'
+foreach ($name in $checks) {
+    $file = ".\verify\$name-check.js"
+    if (!(Test-Path -LiteralPath $file)) { throw "缺少本地回归脚本：$file" }
+    node $file
+    if ($LASTEXITCODE -ne 0) { throw "回归失败：$file" }
+}
+```
+
+### 22.2 Photoshop 真机验收（2026-12-15 部分实测）
+
+Photoshop 27.1.0，基于 `10d9b07` 的本地修订版，使用 1200×900 矩形校准图副本。下表是完整回归计划，并非全部已测试。本轮实测：
+
+- 主体 id=3，另建带蒙版的「阴影」层 id=4 并激活。两次重抠均只处理主体，宿主回读两层均有蒙版，主体非零占比 27.32%。抠图结束无残留选区；若要保留手工选区，操作前先在 PS 存储选区。
+- 一键流程：倾斜 2.58° → 0°。换白底后主体统计由包含背景的 1200×900、亮度 0.917 变为 id=3 的 706×424、亮度 0.695。回退恢复到测试前的图层结构。
+- 停止：PS 正在执行选主体的模态命令时，有点击未进入插件日志；等该命令返回后再次测试，日志记录停止请求，背景、调色和构图未落地，面板解除忙态，随后单独导出成功。
+- 关闭覆盖，连续两次实际导出生成 `-ps-1.jpg`、`-ps-2.jpg`，均通过 1254×1254 解码校验，无遗留导出副本。输入 PNG 与校准原图逐字节一致。
+
+先保存工作，用文档副本、独立输出目录，关闭覆盖原图。每次记录 PS 版本、提交号、输入图层 id、操作前后截图和日志。离线模拟不验证真实宿主的时序或画面。
+
+| 用例 | 操作与通过条件 |
+|---|---|
+| 单跑与一键 | 关闭摆正，分别单跑抠图、开关烘焙跑一键。单跑和关闭烘焙时主路蒙版启用且可编辑；开启时先羽化，成功烘焙后缩览图消失。 |
+| 重复抠图 | 在有蒙版的主体上再次抠图。旧蒙版先清除，不出现反复建蒙版的长重试；再用不同活动层验证未误删其他层的蒙版。 |
+| 单物体 | 用偏斜约 2° 的矩形、已摆正图和明显超过 5° 的图。检查改善、幂等、只提示不动三种分支；锁定背景转普通层后核对新 id。 |
+| 多物体 | 使用偏离画布中心、有透明边距的两个物体，分别测有蒙版和无蒙版。确认选区不切断物体、转后中心稳定、无残留选区；邻近物体外扩框重叠时应跳过。 |
+| 手动与预设 | 带残留选区输入正负角、45°、90°；核对整层方向与连续点击累加。输入调色值后检查手动模式，试 Esc、重开面板和导出再导入。 |
+| 停止与恢复 | 在重试时点停止。观察下一检查点退出、忙态解除、已发命令未自动撤销；再单跑一次确认中止标志已重置。 |
+| 背景替换 | 准备同名像素层、隐藏纯色层与组内纯色层，连续换两次颜色。仅匹配的纯色层被清理，核对删除数量、置底与告警。 |
+| 探针和导出 | 探针前后用户文档、选区与历史不变，临时文档关闭。自选目录后先关闭自动导出预览，再单独导出，核对实际目录与文件名。 |
